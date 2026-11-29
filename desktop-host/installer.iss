@@ -1,6 +1,6 @@
 ; SAZORA Desktop v1.9.23 - Installer (Inno Setup 7)
 #define MyAppName "SAZORA"
-#define MyAppVersion "1.9.23"
+#define MyAppVersion "1.9.28"
 #define MyAppExeName "SAZORA.exe"
 
 [Setup]
@@ -15,7 +15,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=installer
-OutputBaseFilename=SAZORA_1.9.23_Setup
+OutputBaseFilename=SAZORA_1.9.28_Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

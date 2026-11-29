@@ -11,6 +11,7 @@ import {
   type CloudBackupItem,
 } from '../lib/cloudBackup'
 import { useSettings } from '../store/settings'
+import { QrScanner, RecoveryQr } from './RecoveryQr'
 
 function stampLabel(stamp: string, lang: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(stamp)
@@ -55,6 +56,7 @@ export function CloudBackupPanel({ embedded = false }: { embedded?: boolean }) {
   const [recovery, setRecovery] = useState<string | null>(null)
   const [recoveryInput, setRecoveryInput] = useState('')
   const [recoveryBusy, setRecoveryBusy] = useState(false)
+  const [scanOpen, setScanOpen] = useState(false)
 
   useEffect(() => {
     if (!note) return
@@ -195,18 +197,28 @@ export function CloudBackupPanel({ embedded = false }: { embedded?: boolean }) {
     }
   }
 
-  async function saveRecovery() {
-    if (recoveryBusy || !recoveryInput.trim()) return
+  async function applyRecovery(value: string) {
+    const text = value.trim()
+    if (recoveryBusy || !text) return
+    if (!text.startsWith('SZR-KEY1.')) {
+      setNote({ kind: 'err', text: t('cloud.recoveryScanBad') })
+      return
+    }
     setRecoveryBusy(true)
     try {
-      await importRecoveryCode(recoveryInput)
+      await importRecoveryCode(text)
       setRecoveryInput('')
+      setScanOpen(false)
       setNote({ kind: 'ok', text: t('cloud.recoverySaved') })
     } catch (err) {
       handleError(err)
     } finally {
       setRecoveryBusy(false)
     }
+  }
+
+  async function saveRecovery() {
+    await applyRecovery(recoveryInput)
   }
 
   if (!ready) return null
@@ -294,9 +306,18 @@ export function CloudBackupPanel({ embedded = false }: { embedded?: boolean }) {
         <div className="mt-3 rounded-lg border border-line bg-surface-2 p-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="text-[12px] font-semibold">🔑 {t('cloud.recoveryTitle')}</div>
-            <button className="btn btn-ghost !py-0.5 !px-2 text-[11.5px]" onClick={() => void toggleRecovery()}>
-              {recovery ? t('cloud.recoveryHide') : t('cloud.recoveryShow')}
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                className="btn btn-ghost !py-0.5 !px-2 text-[11.5px]"
+                disabled={recoveryBusy}
+                onClick={() => setScanOpen(true)}
+              >
+                {t('cloud.recoveryScan')}
+              </button>
+              <button className="btn btn-ghost !py-0.5 !px-2 text-[11.5px]" onClick={() => void toggleRecovery()}>
+                {recovery ? t('cloud.recoveryHide') : t('cloud.recoveryShow')}
+              </button>
+            </div>
           </div>
           {recovery && (
             <>
@@ -306,6 +327,10 @@ export function CloudBackupPanel({ embedded = false }: { embedded?: boolean }) {
                 <button className="btn !py-1 !px-2.5 text-[11.5px]" onClick={() => void copyRecovery()}>
                   {t('cloud.recoveryCopy')}
                 </button>
+              </div>
+              <div className="mt-3 flex flex-col items-center gap-1.5">
+                <RecoveryQr code={recovery} />
+                <div className="text-[11px] text-faint leading-relaxed text-center">{t('cloud.recoveryQrHint')}</div>
               </div>
               <div className="text-[11px] text-faint mt-3 leading-relaxed">{t('cloud.recoveryImportHint')}</div>
               <div className="flex gap-2 mt-1.5">
@@ -327,6 +352,12 @@ export function CloudBackupPanel({ embedded = false }: { embedded?: boolean }) {
             </>
           )}
         </div>
+
+        <QrScanner
+          open={scanOpen}
+          onClose={() => setScanOpen(false)}
+          onCode={(text) => void applyRecovery(text)}
+        />
 
         {note && (
           <div

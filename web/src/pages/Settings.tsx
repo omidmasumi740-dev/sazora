@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import { createPortal } from 'react-dom'
 import { useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { openAuth, signOut, updateProfileName, useAuth } from '../lib/auth'
+import { openAuth, requireLogin, signOut, updateProfileName, useAuth } from '../lib/auth'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useSettings, ACCENTS, type AccentId, type MenuKey } from '../store/settings'
 import { exportAll, importAll, wipeAll } from '../db/schema'
@@ -254,6 +254,7 @@ export default function SettingsPage() {
 
   /* ---------- بکاپ و بازیابی ---------- */
   async function doExport() {
+    if (!requireLogin()) return
     const data = await exportAll()
     const name = `sazora-backup-${new Date().toISOString().slice(0, 10)}.json`
     if (s.backupDir && hasDesktopBridge()) {

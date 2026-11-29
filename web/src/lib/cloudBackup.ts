@@ -10,10 +10,12 @@
    - توکن‌ها هرگز لاگ نمی‌شوند؛ کلید فقط publishable است
    ============================================================ */
 import JSZip from 'jszip'
-import { db, exportAll } from '../db/schema'
+import { db, exportAll, importAll, mergeMissingAll, type MergeStats } from '../db/schema'
 import { addLocalSnapshot } from './autoBackup'
+import { clearSyncDirty, seenCloudStamp, setSeenCloudStamp } from './syncState'
 import { useSettings } from '../store/settings'
 import { AuthError, getAccessToken, getCurrentUser, isLoggedIn } from './auth'
+import { isAdminEmail } from './admin'
 import {
   APP_SCHEMA_SUPPORTED,
   BACKUP_BUCKET,
@@ -163,6 +165,12 @@ export function readSupportedSchema(): number {
   return APP_SCHEMA_SUPPORTED
 }
 
+/** سهمیهٔ فضای بکاپ هر حساب — ادمین بدون محدودیت، بقیه پیش‌فرض */
+export function backupQuotaBytes(): number {
+  if (isAdminEmail(getCurrentUser()?.email)) return Number.POSITIVE_INFINITY
+  return MAX_BACKUP_BYTES
+}
+
 /* ---------------- رمزنگاری ---------------- */
 
 interface KeyRecord {
@@ -190,12 +198,58 @@ async function saveKeyRecord(userId: string, rec: KeyRecord): Promise<void> {
   await saveSecret(keySecretName(userId), JSON.stringify(rec))
 }
 
-/** کلید رمزنگاری خودکار این کاربر روی این دستگاه؛ بار اول ساخته می‌شود */
-async function ensureKeyRecord(userId: string): Promise<KeyRecord> {
-  const existing = await loadKeyRecord(userId)
-  if (existing) return existing
+/** کلید مشترک حساب در user_metadata — همان کلیدی که نسخهٔ موبایل می‌نویسد/می‌خواند */
+async function fetchAccountKey(token: string): Promise<KeyRecord | null> {
+  try {
+    const user = await supabase.getUser(token)
+    const rec = user.metadata?.backup_key as KeyRecord | undefined
+    if (rec && typeof rec.salt === 'string' && typeof rec.key === 'string') {
+      return { salt: rec.salt, key: rec.key }
+    }
+  } catch {
+    /* آفلاین — کلید محلی کافی است */
+  }
+  return null
+}
+
+const publishedKeys = new Set<string>()
+
+async function publishAccountKey(userId: string, token: string, rec: KeyRecord): Promise<void> {
+  if (publishedKeys.has(userId)) return
+  try {
+    await supabase.updateProfile(token, { backup_key: rec })
+    publishedKeys.add(userId)
+  } catch {
+    /* آفلاین — دفعهٔ بعد */
+  }
+}
+
+/**
+ * کلید رمزنگاری این حساب؛ اولویت با کلید ثبت‌شده در حساب است تا ویندوز و موبایل
+ * خودکار به یک کلید برسند. اگر حساب کلید نداشت، کلید محلی ثبت و منتشر می‌شود.
+ * createNew=false: کلید تازه نساز (فقط خواندن؛ تا بکاپ‌های قدیمی خراب نشوند).
+ */
+async function ensureKeyRecord(
+  userId: string,
+  token?: string,
+  createNew = true,
+): Promise<KeyRecord | null> {
+  const remote = token ? await fetchAccountKey(token) : null
+  const local = await loadKeyRecord(userId)
+  if (remote) {
+    if (!local || local.salt !== remote.salt || local.key !== remote.key) {
+      await saveKeyRecord(userId, remote)
+    }
+    return remote
+  }
+  if (local) {
+    if (token) await publishAccountKey(userId, token, local)
+    return local
+  }
+  if (!createNew) return null
   const rec: KeyRecord = { salt: randomB64(16), key: randomB64(32) }
   await saveKeyRecord(userId, rec)
+  if (token) await publishAccountKey(userId, token, rec)
   return rec
 }
 
@@ -292,7 +346,9 @@ export class CloudBackupService {
   async create_backup(): Promise<{ blob: Blob; metadata: BackupMetadata }> {
     this.ensureLogin()
     const userId = this.userFolder()
-    const keyRec = await ensureKeyRecord(userId)
+    const token = await this.authToken()
+    const keyRec = await ensureKeyRecord(userId, token)
+    if (!keyRec) throw new CloudError('need_passphrase')
 
     const payload = await exportAll()
     const encrypted = await encryptText(JSON.stringify(payload), keyRec.key)
@@ -317,7 +373,7 @@ export class CloudBackupService {
       compression: 'DEFLATE',
       compressionOptions: { level: 9 },
     })
-    if (blob.size > MAX_BACKUP_BYTES) throw new CloudError('too_large')
+    if (blob.size > backupQuotaBytes()) throw new CloudError('too_large')
     return { blob, metadata }
   }
 
@@ -327,12 +383,13 @@ export class CloudBackupService {
    * آپلود با خطای storage_full متوقف می‌شود تا کاربر خودش نسخهٔ قدیمی را حذف کند.
    */
   async upload_backup(blob: Blob): Promise<CloudBackupItem> {
-    if (blob.size > MAX_BACKUP_BYTES) throw new CloudError('too_large')
+    const quota = backupQuotaBytes()
+    if (blob.size > quota) throw new CloudError('too_large')
     const token = await this.authToken()
     const folder = this.userFolder()
     const existing = await this.list_backups()
     const total = existing.reduce((sum, row) => sum + sizeOf(row), 0)
-    if (total + blob.size > MAX_BACKUP_BYTES) throw new CloudError('storage_full')
+    if (total + blob.size > quota) throw new CloudError('storage_full')
     const name = `${stampNow()}.zip`
     const path = `${folder}/${name}`
     try {
@@ -341,6 +398,8 @@ export class CloudBackupService {
       throw mapError(err)
     }
     markBackupNow()
+    clearSyncDirty()
+    setSeenCloudStamp(name.replace(/\.zip$/, ''))
     return {
       name,
       path,
@@ -394,12 +453,16 @@ export class CloudBackupService {
   }
 
   /**
-   * بازیابی کامل:
-   * دانلود → اعتبارسنجی metadata → رمزگشایی → نسخهٔ ایمنی محلی → جایگزینی کامل
+   * خواندن و رمزگشایی فایل بکاپ — بدون اعمال روی داده‌ها.
    * اگر کلید روی این دستگاه نباشد، CloudError('need_passphrase') با salt برمی‌گردد.
    */
-  async restore_backup(path: string, passphrase?: string): Promise<{ safetyPath: string | null }> {
-    const blob = await this.download_backup(path)
+  private async read_payload(
+    blob: Blob,
+    passphrase?: string,
+  ): Promise<{
+    metadata: BackupMetadata
+    payload: { app?: string; data?: Record<string, unknown[]>; profile?: unknown }
+  }> {
     let metadata: BackupMetadata
     let encryptedBin: Uint8Array | null = null
     let legacyJson: string | null = null
@@ -454,14 +517,25 @@ export class CloudBackupService {
     } catch {
       throw new CloudError('invalid_file')
     }
-    const payload = incoming as { app?: string; data?: Record<string, unknown[]> }
+    const payload = incoming as { app?: string; data?: Record<string, unknown[]>; profile?: unknown }
     if (!payload || payload.app !== 'sazora' || !payload.data) throw new CloudError('invalid_file')
+    return { metadata, payload }
+  }
+
+  /**
+   * بازیابی کامل:
+   * دانلود → اعتبارسنجی metadata → رمزگشایی → نسخهٔ ایمنی محلی → جایگزینی کامل
+   * اگر کلید روی این دستگاه نباشد، CloudError('need_passphrase') با salt برمی‌گردد.
+   */
+  async restore_backup(path: string, passphrase?: string): Promise<{ safetyPath: string | null }> {
+    const blob = await this.download_backup(path)
+    const { payload } = await this.read_payload(blob, passphrase)
 
     const before = await exportAll()
     const safetyPath = await savePreRestore(JSON.stringify(before))
     try {
-      await replaceAllData(payload.data)
-      applyBackupProfile((payload as { profile?: unknown }).profile)
+      await replaceAllData((payload.data ?? {}) as Record<string, unknown[]>)
+      applyBackupProfile(payload.profile)
     } catch {
       try {
         await replaceAllData(before.data as unknown as Record<string, unknown[]>)
@@ -470,17 +544,94 @@ export class CloudBackupService {
       }
       throw new CloudError('restore_failed')
     }
+    const name = path.split('/').pop() ?? ''
+    setSeenCloudStamp(name.replace(/\.zip$/i, ''))
+    clearSyncDirty()
     notify()
     return { safetyPath }
   }
 
-  /** به‌روزرسانی داده از ابر: آخرین بکاپ حساب روی این دستگاه اعمال می‌شود */
-  async pull_latest(passphrase?: string): Promise<{ from: CloudBackupItem; safetyPath: string | null }> {
+  /** جدیدترین نسخهٔ قابل رمزگشایی با کلید این دستگاه (نسخه‌های مال دستگاه دیگر رد می‌شوند) */
+  async read_latest(passphrase?: string): Promise<{
+    from: CloudBackupItem
+    payload: { app?: string; data?: Record<string, unknown[]>; profile?: unknown }
+  }> {
+    /* کلید حساب (اگر دستگاه دیگر ثبت کرده) را قبل از رمزگشایی بردار */
+    try {
+      const token = await this.authToken()
+      await ensureKeyRecord(this.userFolder(), token, false)
+    } catch {
+      /* بدون کلید حساب هم تلاش می‌کنیم */
+    }
     const list = await this.list_backups()
     if (!list.length) throw new CloudError('no_backup')
-    const latest = list[0]
-    const res = await this.restore_backup(latest.path, passphrase)
-    return { from: latest, safetyPath: res.safetyPath }
+    let lastErr: unknown = null
+    for (const item of list.slice(0, 20)) {
+      try {
+        const blob = await this.download_backup(item.path)
+        const { payload } = await this.read_payload(blob, passphrase)
+        return { from: item, payload }
+      } catch (err) {
+        lastErr = err
+        if (err instanceof CloudError) {
+          if (
+            err.code === 'offline' ||
+            err.code === 'timeout' ||
+            err.code === 'session_expired' ||
+            err.code === 'rate_limit'
+          ) {
+            throw err
+          }
+          continue
+        }
+        throw err
+      }
+    }
+    throw lastErr instanceof CloudError ? lastErr : new CloudError('invalid_file')
+  }
+
+  /**
+ * ادغام جدیدترین نسخهٔ ابری با داده‌های محلی (بدون پاک‌کردن).
+ * - نسخه‌ای که همین دستگاه آخرین بار دیده/آپلود کرده دوباره اعمال نمی‌شود
+ *   (وگرنه تغییرات محلیِ آپلودنشده با نسخهٔ قبلی خودِ دستگاه بازنویسی می‌شد).
+ * - نسخهٔ ابری جدیدتر: رکوردهای هم‌شناسه بازنویسی می‌شوند (آخرین نوشته برنده است).
+ * - نسخهٔ ابری قدیمی‌تر (مثلاً آپلود دستگاه دیگر پیش از تغییرات محلی): فقط رکوردهای غایب اضافه می‌شوند.
+ */
+  async merge_latest(passphrase?: string): Promise<{ from: CloudBackupItem; stats: MergeStats }> {
+    const { from, payload } = await this.read_latest(passphrase)
+    const seen = seenCloudStamp()
+    if (seen && from.stamp === seen) {
+      return { from, stats: { added: 0, updated: 0, tables: {} } }
+    }
+    const overwrite = !seen || from.stamp > seen
+    const stats = overwrite ? await importAll(payload) : await mergeMissingAll(payload)
+    if (overwrite) applyBackupProfile(payload.profile)
+    setSeenCloudStamp(from.stamp)
+    notify()
+    return { from, stats }
+  }
+
+  /** نگه‌داشتن تعداد محدودی نسخهٔ ابری؛ فقط نسخه‌های خیلی قدیمی حذف می‌شوند */
+  async prune_backups(keep = 40): Promise<void> {
+    try {
+      const list = await this.list_backups()
+      for (const item of list.slice(keep)) {
+        try {
+          await this.delete_backup(item.path)
+        } catch {
+          /* حذف بعدی */
+        }
+      }
+    } catch {
+      /* آفلاین — بعداً */
+    }
+  }
+
+  /** به‌روزرسانی داده از ابر: جدیدترین نسخهٔ قابل خواندن کامل جایگزین می‌شود */
+  async pull_latest(passphrase?: string): Promise<{ from: CloudBackupItem; safetyPath: string | null }> {
+    const { from } = await this.read_latest(passphrase)
+    const res = await this.restore_backup(from.path, passphrase)
+    return { from, safetyPath: res.safetyPath }
   }
 }
 
@@ -494,7 +645,14 @@ const RECOVERY_PREFIX = 'SZR-KEY1'
 export async function exportRecoveryCode(): Promise<string> {
   const user = getCurrentUser()
   if (!user) throw new CloudError('login_required')
-  const rec = await ensureKeyRecord(user.id)
+  let token: string | undefined
+  try {
+    token = await getAccessToken()
+  } catch {
+    /* آفلاین — کد از کلید محلی ساخته می‌شود */
+  }
+  const rec = await ensureKeyRecord(user.id, token)
+  if (!rec) throw new CloudError('need_passphrase')
   return `${RECOVERY_PREFIX}.${rec.salt}.${rec.key}`
 }
 
@@ -512,7 +670,16 @@ export async function importRecoveryCode(code: string): Promise<void> {
   } catch {
     throw new CloudError('bad_key')
   }
-  await saveKeyRecord(user.id, { salt: parts[1], key: parts[2] })
+  const rec = { salt: parts[1], key: parts[2] }
+  await saveKeyRecord(user.id, rec)
+  /* کلید را روی حساب هم بگذار تا دستگاه‌های دیگر (مثلاً موبایل) خودکار همان را بردارند */
+  try {
+    const token = await getAccessToken()
+    publishedKeys.delete(user.id)
+    await publishAccountKey(user.id, token, rec)
+  } catch {
+    /* آفلاین — بعداً با آپلود بعدی منتشر می‌شود */
+  }
 }
 
 let dailyRunning = false

@@ -2,6 +2,7 @@ import { useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { db, type RateItem, type Measurement, type RateUnit } from '../../db/schema'
 import { todayJalali } from '../../lib/jalali'
+import { requireLogin } from '../../lib/auth'
 import { faDigits, groupDigits } from '../../lib/format'
 import { UNITS, money, moneyShort, qty, unitLabel, downloadElementPNG } from '../../lib/rates'
 import {
@@ -46,6 +47,7 @@ export default function RatesTab({
 
   async function downloadPNG() {
     if (!stmtRef.current) return
+    if (!requireLogin()) return
     setPngBusy(true)
     try {
       await downloadElementPNG(stmtRef.current, `soraat-vaziat-${projectId}.png`)

@@ -26,6 +26,8 @@ export default function BoardPage() {
 
   const tasks = useLiveQuery(() => db.tasks.orderBy('order').toArray(), [], [] as Task[])
   const projects = useLiveQuery(() => db.projects.toArray(), [], [])
+  /* پروژه‌های تکمیل‌شده در انتخاب کارت جدید نمی‌آیند */
+  const openProjects = projects.filter((p) => p.status !== 'done')
 
   const hasAny = tasks.length > 0
 
@@ -62,7 +64,7 @@ export default function BoardPage() {
         </div>
       </div>
 
-      {formOpen && <TaskForm projects={projects} onDone={() => setFormOpen(false)} />}
+      {formOpen && <TaskForm projects={openProjects} onDone={() => setFormOpen(false)} />}
 
       <div id="board-export">
 

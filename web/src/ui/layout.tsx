@@ -10,7 +10,14 @@ import { Kbd } from './components'
 import { useSettings } from '../store/settings'
 import { markFileBackup } from '../pages/Settings'
 import { PROFILE_EVENT, getProfilePhoto } from '../lib/profile'
-import { openAuth, useAuth } from '../lib/auth'
+import { openAuth, requireLogin, useAuth } from '../lib/auth'
+import {
+  SYNC_DONE,
+  SYNC_NEED_KEY,
+  SYNC_OFFLINE,
+  startCloudAutoSync,
+  syncNow,
+} from '../lib/cloudAutoSync'
 
 /* ---------- آیکون‌ها ---------- */
 const I = {
@@ -254,6 +261,7 @@ export function Topbar({ title, onOpenMenu }: { title: string; onOpenMenu?: () =
   const [saveOpen, setSaveOpen] = useState(false)
   const [saveBusy, setSaveBusy] = useState<'local' | 'cloud' | 'pull' | null>(null)
   const [saveNote, setSaveNote] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const [syncBanner, setSyncBanner] = useState<'offline' | 'key' | null>(null)
   const saveRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -278,8 +286,40 @@ export function Topbar({ title, onOpenMenu }: { title: string; onOpenMenu?: () =
     return () => clearTimeout(id)
   }, [saveNote])
 
+  /* همگام‌سازی خودکار ابری — یک‌بار فعال‌سازی پیش‌فرض و سپس زمان‌بند */
+  useEffect(() => {
+    try {
+      if (!localStorage.getItem('sazora-auto-cloud-sync-on')) {
+        localStorage.setItem('sazora-auto-cloud-sync-on', '1')
+        useSettings.getState().setAutoCloudBackup(true)
+      }
+    } catch {
+      /* ignore */
+    }
+    const stop = startCloudAutoSync()
+    const onOffline = () => setSyncBanner('offline')
+    const onNeedKey = () => setSyncBanner('key')
+    const onDone = () => setSyncBanner(null)
+    const onOnline = () => setSyncBanner(null)
+    window.addEventListener(SYNC_OFFLINE, onOffline)
+    window.addEventListener(SYNC_NEED_KEY, onNeedKey)
+    window.addEventListener(SYNC_DONE, onDone)
+    window.addEventListener('online', onOnline)
+    return () => {
+      stop()
+      window.removeEventListener(SYNC_OFFLINE, onOffline)
+      window.removeEventListener(SYNC_NEED_KEY, onNeedKey)
+      window.removeEventListener(SYNC_DONE, onDone)
+      window.removeEventListener('online', onOnline)
+    }
+  }, [])
+
   async function quickLocalSave() {
     if (saveBusy) return
+    if (!requireLogin()) {
+      setSaveOpen(false)
+      return
+    }
     setSaveBusy('local')
     setSaveNote(null)
     try {
@@ -391,6 +431,28 @@ export function Topbar({ title, onOpenMenu }: { title: string; onOpenMenu?: () =
 
   return (
     <header className="h-14 shrink-0 border-b border-line flex items-center gap-3 px-4 sm:px-6 bg-bg">
+      {syncBanner && (
+        <div
+          className="fixed bottom-4 left-1/2 z-[75] flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-[12px] shadow-float"
+          dir={settings.lang === 'fa' ? 'rtl' : 'ltr'}
+        >
+          <span>{syncBanner === 'offline' ? t('cloud.autoSyncOffline') : t('cloud.autoSyncNeedKey')}</span>
+          {syncBanner === 'offline' && (
+            <button
+              className="btn !py-1 !px-2.5 text-[11.5px]"
+              onClick={() => void syncNow({ force: true })}
+            >
+              {t('cloud.autoSyncRetry')}
+            </button>
+          )}
+          <button
+            className="btn btn-ghost !py-1 !px-2 text-[11.5px]"
+            onClick={() => setSyncBanner(null)}
+          >
+            ✕
+          </button>
+        </div>
+      )}
       <button
         className="lg:hidden btn btn-ghost !px-2"
         onClick={onOpenMenu}

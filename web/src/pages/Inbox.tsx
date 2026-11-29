@@ -23,6 +23,8 @@ const TX_TYPES: { id: Transaction['type']; label: string }[] = [
 export default function InboxPage() {
   const today = todayJalali()
   const projects = useLiveQuery(() => db.projects.toArray(), [], [])
+  /* پروژه‌های تکمیل‌شده در انتخاب‌ها نمایش داده نمی‌شوند */
+  const openProjects = (projects ?? []).filter((p) => p.status !== 'done')
   const workers = useLiveQuery(() => db.workers.toArray(), [], [])
   const tasks = useLiveQuery(() => db.tasks.toArray(), [], [])
 
@@ -73,7 +75,7 @@ export default function InboxPage() {
 
       <div className="flex flex-col gap-3 mb-6">
         <Section title="＋ تسک جدید" defaultOpen>
-          <TaskForm projectNames={projects.map((p) => ({ id: p.id!, name: p.name }))} today={today} />
+          <TaskForm projectNames={openProjects.map((p) => ({ id: p.id!, name: p.name }))} today={today} />
         </Section>
         <Section title="＋ تراکنش">
           <TxForm today={today} />
@@ -82,7 +84,7 @@ export default function InboxPage() {
           <AttForm workers={(workers ?? []).map((w) => ({ id: w.id!, name: w.name }))} today={today} />
         </Section>
         <Section title="＋ گزارش کار">
-          <LogForm projects={[{ id: 0, name: 'بدون پروژه' }, ...projects.map((p) => ({ id: p.id!, name: p.name }))]} today={today} />
+          <LogForm projects={[{ id: 0, name: 'بدون پروژه' }, ...openProjects.map((p) => ({ id: p.id!, name: p.name }))]} today={today} />
         </Section>
       </div>
 

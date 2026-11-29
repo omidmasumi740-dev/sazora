@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { db, type Worker, type Attendance, type Payment, type DayLog, type Stage } from '../db/schema'
+import { db, type Worker, type Attendance, type Payment, type DayLog, type Stage, type Project } from '../db/schema'
 import {
   FA_MONTHS,
   addDays,
@@ -221,30 +221,6 @@ function DailyView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected])
 
-  async function toggleWorker(workerId: number) {
-    const existing = selectedAttendance.find((a) => a.workerId === workerId)
-    if (existing) {
-      const w = workers.find((x) => x.id === workerId)
-      const label = w?.name ?? ''
-      if (!window.confirm(`حضور ${label} در تاریخ ${formatJalali(selected)} حذف بشه؟`)) return
-      if (existing.id) await db.attendances.delete(existing.id)
-    } else {
-      const w = workers.find((x) => x.id === workerId)
-      await db.attendances.add({
-        workerId,
-        date: selected,
-        hours: 8,
-        projectId: w?.projectId ?? null,
-        createdAt: Date.now(),
-      })
-    }
-  }
-
-  async function setHours(attendanceId: number, value: number) {
-    if (!Number.isFinite(value) || value < 0) return
-    await db.attendances.update(attendanceId, { hours: Math.min(24, value) })
-  }
-
   async function markAll() {
     const missing = activeWorkers.filter((w) => !selectedAttendance.some((a) => a.workerId === w.id))
     await db.attendances.bulkAdd(
@@ -252,7 +228,7 @@ function DailyView() {
         workerId: w.id!,
         date: selected,
         hours: 8,
-        projectId: w.projectId ?? null,
+        projectId: dayProject || w.projectId || null,
         createdAt: Date.now(),
       })),
     )
@@ -443,66 +419,16 @@ function DailyView() {
           ) : (
             [...activeWorkers]
               .sort((a, b) => Number(b.isSelf ?? false) - Number(a.isSelf ?? false))
-              .map((w) => {
-                const att = selectedAttendance.find((a) => a.workerId === w.id)
-                const present = !!att
-                const project = projects.find((p) => p.id === w.projectId)
-                return (
-                  <div
-                    key={w.id}
-                    className={`flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-0 transition-colors ${
-                      present ? 'bg-[color:var(--b-accent-soft)]' : ''
-                    }`}
-                  >
-                    <button
-                      onClick={() => toggleWorker(w.id!)}
-                      className={`w-[18px] h-[18px] rounded-md border-[1.5px] grid place-items-center text-[10px] shrink-0 ${
-                        present ? 'text-white border-transparent' : 'bg-surface border-line'
-                      }`}
-                      style={present ? { background: 'var(--b-accent)' } : undefined}
-                      title={present ? t('workers.absent') : t('workers.present')}
-                    >
-                      {present ? '✓' : ''}
-                    </button>
-
-                    <Avatar name={w.name} photo={w.photo} size={30} />
-
-                    <div className="flex-1 min-w-0">
-                      <div className="text-[13px] font-medium truncate flex items-center gap-1.5">
-                        {w.name}
-                        {w.isSelf && <Chip tone="accent" className="!text-[10px] !py-0">⭐ {t('workers.self')}</Chip>}
-                      </div>
-                      <div className="flex items-center gap-1.5 mt-0.5">
-                        <span className="chip !py-0 !text-[10.5px]">{w.role}</span>
-                        {project && (
-                          <span className="text-[10.5px] text-faint truncate">{project.name}</span>
-                        )}
-                      </div>
-                    </div>
-
-                    {present && att ? (
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="number"
-                          min={0}
-                          max={24}
-                          step={0.5}
-                          defaultValue={att.hours}
-                          onBlur={(e) => setHours(att.id!, Number(e.target.value))}
-                          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                          className="w-14 text-center text-[12.5px] font-semibold bg-surface border border-line rounded-md py-1 tabular-nums outline-none focus:border-[color:var(--b-accent)]"
-                          dir="ltr"
-                        />
-                        <span className="text-[11px] text-muted">ساعت</span>
-                      </div>
-                    ) : (
-                      <div className="text-[11.5px] text-faint">
-                        {groupDigits(w.dailyWage)} <span className="text-[10px]">تومان/روز</span>
-                      </div>
-                    )}
-                  </div>
-                )
-              })
+              .map((w) => (
+                <DayWorkerRow
+                  key={w.id}
+                  worker={w}
+                  att={selectedAttendance.find((a) => a.workerId === w.id)}
+                  selected={selected}
+                  dayProject={dayProject}
+                  projectName={projects.find((p) => p.id === w.projectId)?.name}
+                />
+              ))
           )}
         </div>
 
@@ -520,9 +446,165 @@ function DailyView() {
 }
 
 /* ============================================================
-   گزارش‌های متنی کار روز — چند گزارش تیتر‌وار در روز
-   تیتر هر گزارش = خط اول متن (bold)، بقیه توضیح
+   سطر حضور یک کارگر — انتخاب شخص، تعیین ساعت، تأیید با «اوکی»
    ============================================================ */
+function DayWorkerRow({
+  worker,
+  att,
+  selected,
+  dayProject,
+  projectName,
+}: {
+  worker: Worker
+  att?: Attendance
+  selected: string
+  dayProject: number
+  projectName?: string
+}) {
+  const { t, i18n } = useTranslation()
+  const [draftOpen, setDraftOpen] = useState(false)
+  const [hours, setHours] = useState(att ? String(att.hours) : '8')
+  const present = !!att
+  const okLabel = i18n.language === 'en' ? 'OK' : 'اوکی'
+
+  useEffect(() => {
+    setHours(att ? String(att.hours) : '8')
+  }, [att?.id, att?.hours])
+
+  function parsedHours(): number | null {
+    const h = Number(hours)
+    if (!hours.trim() || !Number.isFinite(h) || h < 0) return null
+    return Math.min(24, h)
+  }
+
+  async function confirmPresence() {
+    const h = parsedHours()
+    if (h == null || !worker.id) return
+    await db.attendances.add({
+      workerId: worker.id,
+      date: selected,
+      hours: h,
+      projectId: dayProject || worker.projectId || null,
+      createdAt: Date.now(),
+    })
+    setDraftOpen(false)
+  }
+
+  async function saveHours() {
+    const h = parsedHours()
+    if (h == null || !att?.id) return
+    if (h !== att.hours) await db.attendances.update(att.id, { hours: h })
+  }
+
+  async function remove() {
+    if (!att?.id) return
+    if (!window.confirm(`حضور ${worker.name} در تاریخ ${formatJalali(selected)} حذف بشه؟`)) return
+    await db.attendances.delete(att.id)
+  }
+
+  return (
+    <div
+      className={`px-3 py-2.5 border-b border-line last:border-0 transition-colors ${
+        present ? 'bg-[color:var(--b-accent-soft)]' : ''
+      }`}
+    >
+      <div className="flex items-center gap-2">
+        <Avatar name={worker.name} photo={worker.photo} size={30} />
+
+        <div className="flex-1 min-w-0">
+          <div className="text-[13px] font-medium truncate flex items-center gap-1.5">
+            {worker.name}
+            {worker.isSelf && <Chip tone="accent" className="!text-[10px] !py-0">⭐ {t('workers.self')}</Chip>}
+          </div>
+          <div className="flex items-center gap-1.5 mt-0.5">
+            <span className="chip !py-0 !text-[10.5px]">{worker.role}</span>
+            {projectName && <span className="text-[10.5px] text-faint truncate">{projectName}</span>}
+          </div>
+        </div>
+
+        {present && att ? (
+          <div className="flex items-center gap-1 shrink-0">
+            <input
+              type="number"
+              min={0}
+              max={24}
+              step={0.5}
+              value={hours}
+              onChange={(e) => setHours(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void saveHours()
+                if (e.key === 'Escape') setHours(String(att.hours))
+              }}
+              className="w-12 text-center text-[12.5px] font-semibold bg-surface border border-line rounded-md py-1 tabular-nums outline-none focus:border-[color:var(--b-accent)]"
+              dir="ltr"
+              aria-label={t('workers.hoursToday')}
+            />
+            <span className="text-[11px] text-muted">ساعت</span>
+            <button
+              className="btn btn-primary !py-1 !px-2.5 text-[11.5px]"
+              onClick={saveHours}
+              disabled={parsedHours() === att.hours}
+              title={t('common.save')}
+            >
+              {okLabel}
+            </button>
+            <button
+              className="btn btn-ghost !px-1.5 !py-1 text-[12px]"
+              onClick={remove}
+              title={t('workers.absent')}
+            >
+              🗑
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="text-[11px] text-faint hidden sm:block">
+              {groupDigits(worker.dailyWage)} <span className="text-[10px]">تومان/روز</span>
+            </div>
+            <button
+              className={`btn !py-1 !px-2.5 text-[11.5px] ${draftOpen ? 'btn-primary' : ''}`}
+              onClick={() => setDraftOpen((v) => !v)}
+            >
+              ✓ {t('workers.present')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {!present && draftOpen && (
+        <form
+          className="flex flex-wrap items-center gap-1.5 mt-2 ps-9"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void confirmPresence()
+          }}
+        >
+          <span className="text-[11px] text-muted">{t('workers.hoursToday')}:</span>
+          <input
+            type="number"
+            autoFocus
+            min={0}
+            max={24}
+            step={0.5}
+            value={hours}
+            onChange={(e) => setHours(e.target.value)}
+            onKeyDown={(e) => e.key === 'Escape' && setDraftOpen(false)}
+            className="w-14 text-center text-[12.5px] font-semibold bg-surface border border-line rounded-md py-1 tabular-nums outline-none focus:border-[color:var(--b-accent)]"
+            dir="ltr"
+            aria-label={t('workers.hoursToday')}
+          />
+          <span className="text-[11px] text-muted">ساعت</span>
+          <button type="submit" className="btn btn-primary !py-1 !px-3 text-[11.5px]" disabled={parsedHours() == null}>
+            {okLabel}
+          </button>
+          <button type="button" className="btn !py-1 !px-2 text-[11.5px]" onClick={() => setDraftOpen(false)}>
+            {t('common.cancel')}
+          </button>
+        </form>
+      )}
+    </div>
+  )
+}
 function DayLogList({ date }: { date: string }) {
   const { t } = useTranslation()
   const [projectId, setProjectId] = useState<number>(0)
@@ -535,7 +617,9 @@ function DayLogList({ date }: { date: string }) {
     [date],
     [] as DayLog[],
   )
-  const projects = useLiveQuery(() => db.projects.orderBy('createdAt').toArray(), [], [] as { id?: number; name: string }[])
+  const projects = useLiveQuery(() => db.projects.orderBy('createdAt').toArray(), [], [] as Project[])
+  /* پروژه‌های تکمیل‌شده در انتخاب‌ها نمی‌آیند */
+  const openProjects = projects.filter((p) => p.status !== 'done')
   const stages = useLiveQuery(
     () => (projectId ? db.stages.where('projectId').equals(projectId).toArray() : Promise.resolve([] as Stage[])),
     [projectId],
@@ -580,7 +664,7 @@ function DayLogList({ date }: { date: string }) {
       <form onSubmit={add} className="flex flex-col gap-2">
         <select className="field !py-1.5 !text-[12.5px]" value={projectId} onChange={(e) => { setProjectId(Number(e.target.value)); setStageId(0) }}>
           <option value={0}>بدون پروژه</option>
-          {projects.map((p) => (
+          {openProjects.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name}
             </option>
@@ -1196,7 +1280,8 @@ function AddWorkerButton() {
   const [phone, setPhone] = useState('')
   const [isSelf, setIsSelf] = useState(false)
   const [photo, setPhoto] = useState<string | undefined>(undefined)
-  const projects = useLiveQuery(() => db.projects.toArray(), [], [])
+  const projects = useLiveQuery(() => db.projects.toArray(), [], [] as Project[])
+  const openProjects = projects.filter((p) => p.status !== 'done')
   const [projectId, setProjectId] = useState<number | ''>('')
 
   async function onPhoto(e: ChangeEvent<HTMLInputElement>) {
@@ -1323,7 +1408,7 @@ function AddWorkerButton() {
               onChange={(e) => setProjectId(e.target.value === '' ? '' : Number(e.target.value))}
             >
               <option value="">—</option>
-              {projects.map((p) => (
+              {openProjects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -1361,7 +1446,9 @@ function AddWorkerButton() {
 function WorkerManager() {
   const { t } = useTranslation()
   const workers = useLiveQuery(() => db.workers.toArray(), [], [] as Worker[])
-  const projects = useLiveQuery(() => db.projects.orderBy('createdAt').toArray(), [], [] as { id?: number; name: string }[])
+  const projects = useLiveQuery(() => db.projects.orderBy('createdAt').toArray(), [], [] as Project[])
+  /* پروژه‌های تکمیل‌شده در انتخاب‌ها نمی‌آیند */
+  const openProjects = projects.filter((p) => p.status !== 'done')
   const [open, setOpen] = useState(false)
   const [showInactive, setShowInactive] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
@@ -1551,7 +1638,7 @@ function WorkerManager() {
                   <Field label={t('task.project')}>
                     <select className="field" value={fProject} onChange={(e) => setFProject(e.target.value === '' ? '' : Number(e.target.value))}>
                       <option value="">—</option>
-                      {projects.map((p) => (
+                      {openProjects.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
                         </option>

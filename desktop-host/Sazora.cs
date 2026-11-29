@@ -279,6 +279,13 @@ namespace SAZORA
                     browser.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
                     browser.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
                     browser.CoreWebView2.WebMessageReceived += OnWebMessage;
+                    browser.CoreWebView2.PermissionRequested += (ps, pe) =>
+                    {
+                        if (pe.PermissionKind == CoreWebView2PermissionKind.Camera)
+                        {
+                            pe.State = CoreWebView2PermissionState.Allow;
+                        }
+                    };
                     browser.CoreWebView2.Navigate("http://127.0.0.1:" + Program.port + "/");
                 }
                 else

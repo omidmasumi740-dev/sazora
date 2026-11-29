@@ -786,26 +786,49 @@ const ALL_TABLES = [
 async function mergeTable(
   table: Table<IdRow, number>,
   rows: unknown[] | undefined,
+  overwrite = true,
 ): Promise<{ added: number; updated: number }> {
   if (!Array.isArray(rows) || rows.length === 0) return { added: 0, updated: 0 }
   const clean = rows.filter((r): r is IdRow => !!r && typeof r === 'object' && !Array.isArray(r))
   if (clean.length === 0) return { added: 0, updated: 0 }
-  const existing = new Set<number | string>(
-    (await table.toCollection().primaryKeys()) as unknown as Array<number | string>,
-  )
+  const keys = (await table.toCollection().primaryKeys()) as unknown as Array<number | string>
+  const existing = new Set<number | string>(keys)
+  const pkPath = table.schema.primKey.keyPath
+  const keyOf = (r: IdRow): number | string | undefined => {
+    if (typeof pkPath !== 'string') return r.id
+    const v = (r as Record<string, unknown>)[pkPath]
+    return typeof v === 'number' || typeof v === 'string' ? v : undefined
+  }
+  const toWrite = overwrite
+    ? clean
+    : clean.filter((r) => {
+        const k = keyOf(r)
+        return k === undefined || !existing.has(k)
+      })
   let added = 0
   let updated = 0
-  for (const r of clean) {
-    if ((typeof r.id === 'number' || typeof r.id === 'string') && existing.has(r.id)) updated++
+  for (const r of toWrite) {
+    const k = keyOf(r)
+    if (k !== undefined && existing.has(k)) updated++
     else added++
   }
-  // bulkPut: هم رکوردهای موجود را جایگزین می‌کند و هم رکوردهای تازه را اضافه می‌کند
-  await table.bulkPut(clean)
+  if (toWrite.length) {
+    if (overwrite) await table.bulkPut(toWrite)
+    else await table.bulkAdd(toWrite)
+  }
   return { added, updated }
 }
 
-/** ادغام بکاپ با داده‌های فعلی — بدون پاک‌کردن چیزی */
-export async function mergeAll(payload: unknown): Promise<MergeStats> {
+/**
+ * ادغام بکاپ با داده‌های فعلی — بدون پاک‌کردن چیزی.
+ * overwrite=false فقط رکوردهای غایب را اضافه می‌کند و نسخهٔ محلی رکوردهای موجود را نگه می‌دارد
+ * (برای ادغام نسخهٔ ابری قدیمی‌تر از آخرین آپلود همین دستگاه).
+ */
+export async function mergeAll(
+  payload: unknown,
+  opts: { overwrite?: boolean } = {},
+): Promise<MergeStats> {
+  const overwrite = opts.overwrite !== false
   const p = payload as { app?: string; data?: Record<string, unknown[]>; profile?: unknown }
   if (!p || p.app !== 'sazora' || !p.data) throw new Error('invalid-backup')
   const d = p.data
@@ -842,7 +865,7 @@ export async function mergeAll(payload: unknown): Promise<MergeStats> {
 
   await db.transaction('rw', ALL_TABLES as unknown as Table[], async () => {
     for (const [name, table, rows] of pairs) {
-      const r = await mergeTable(table, rows)
+      const r = await mergeTable(table, rows, overwrite)
       stats.tables[name] = r
       stats.added += r.added
       stats.updated += r.updated
@@ -850,6 +873,11 @@ export async function mergeAll(payload: unknown): Promise<MergeStats> {
   })
   applyBackupProfile(p.profile)
   return stats
+}
+
+/** ادغام «فقط افزودن» — رکوردهای هم‌شناسهٔ محلی دست نمی‌خورند (نسخهٔ ابری قدیمی‌تر) */
+export async function mergeMissingAll(payload: unknown): Promise<MergeStats> {
+  return mergeAll(payload, { overwrite: false })
 }
 
 /** جایگزینی کامل — پاک‌سازی و نوشتن بکاپ (رفتار قدیمی) */

@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { db, exportAll, importAll, type AutoBackup } from '../db/schema'
 import { useSettings } from '../store/settings'
 import { hasDesktopBridge, saveFileToFolder } from './updater'
+import { isLoggedIn } from './auth'
 
 /* ============================================================
    ذخیرهٔ خودکار ساعتی — تا وقتی اپ باز است
@@ -115,7 +116,7 @@ export async function runAutoBackup(force = false): Promise<boolean> {
 
     // همیشه یک نسخه داخل برنامه (۵ نسخهٔ آخر) نگه می‌داریم تا تاریخچهٔ بازیابی وجود داشته باشد
     const snapOk = await saveSnapshot(json)
-    if (hasDesktopBridge() && folder) {
+    if (hasDesktopBridge() && folder && isLoggedIn()) {
       const res = await saveFileToFolder('sazora-auto-latest.json', json, folder)
       if (res.ok) {
         mode = 'file'
