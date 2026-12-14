@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type Task, type Priority, type TaskStatus } from '../db/schema'
 import { useSettings } from '../store/settings'
-import { todayJalali, daysUntil, toJalali, formatJalali, addDays, monthDays, startOfMonth, addMonths, weekdayOf, FA_MONTHS } from '../lib/jalali'
+import { todayJalali, daysUntil, toJalali, formatJalali, addDays, monthDays, startOfMonth, startOfWeek, addMonths, weekdayOf, FA_MONTHS } from '../lib/jalali'
 import { quoteOfDay, randomQuote, type Quote } from '../lib/quotes'
 import { faDigits } from '../lib/format'
 import { EmptyState, Bar } from '../ui/components'
@@ -256,47 +256,70 @@ export default function TodayPage() {
   )
 }
 
-/* ---------- تقویم بزرگ تسک‌های آینده (هفتگی/ماهانه) ---------- */
+/* ---------- تقویم تسک‌ها (هفتگی/ماهانه) — شامل کارهای انجام‌شده ---------- */
 const CAL_PRIO_COLOR = ['var(--b-red)', 'var(--b-orange)', 'var(--b-accent)', 'var(--b-muted)'] as const
 
 function UpcomingCalendar({ tasks, today }: { tasks: Task[]; today: string }) {
-  const [mode, setMode] = useState<'week' | 'month'>('month')
+  const [mode, setMode] = useState<'week' | 'month'>('week')
   const [cursor, setCursor] = useState(today)
 
-  const future = tasks.filter((t) => !t.parentId && t.status !== 'done' && t.dueDate && t.dueDate > today)
+  /* تسک انجام‌شده روی «تاریخ انجام» و بقیه روی «سررسید» قرار می‌گیرد */
   const byDate = new Map<string, Task[]>()
-  for (const t of future) {
-    const k = t.dueDate!
-    if (!byDate.has(k)) byDate.set(k, [])
-    byDate.get(k)!.push(t)
+  const put = (date: string | null | undefined, t: Task) => {
+    if (!date) return
+    if (!byDate.has(date)) byDate.set(date, [])
+    byDate.get(date)!.push(t)
   }
-  for (const list of byDate.values()) list.sort((a, b) => a.priority - b.priority)
+  for (const t of tasks) {
+    if (t.parentId) continue
+    if (t.status === 'done') put(t.completedAt ? toJalali(new Date(t.completedAt)) : t.dueDate, t)
+    else if (t.dueDate) put(t.dueDate, t)
+  }
+  for (const list of byDate.values()) {
+    list.sort((a, b) => (a.status === 'done' ? 1 : 0) - (b.status === 'done' ? 1 : 0) || a.priority - b.priority)
+  }
 
   const chip = (t: Task) => (
     <span
       key={t.id}
-      className="flex items-center gap-1 text-[11px] leading-tight bg-surface-2 border border-line rounded-md px-1.5 py-1 truncate"
-      title={t.title}
+      className={`flex items-center gap-1 text-[11px] leading-tight bg-surface-2 border border-line rounded-md px-1.5 py-1 truncate ${
+        t.status === 'done' ? 'text-faint line-through' : ''
+      }`}
+      title={`${t.title}${t.status === 'done' ? ' ✓ انجام‌شده' : ''}`}
     >
-      <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: CAL_PRIO_COLOR[t.priority] }} />
+      {t.status === 'done' ? (
+        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'var(--b-green)' }} />
+      ) : (
+        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: CAL_PRIO_COLOR[t.priority] }} />
+      )}
       <span className="truncate">{t.title}</span>
     </span>
   )
 
   const [cy, cm] = cursor.split('-').map(Number)
+  const weekStart = startOfWeek(cursor)
+  const weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i))
+  const monthList = monthDays(cursor)
+  const shownCount =
+    mode === 'week'
+      ? weekDays.reduce((n, d) => n + (byDate.get(d)?.length ?? 0), 0)
+      : monthList.reduce((n, d) => n + (byDate.get(d)?.length ?? 0), 0)
+
+  const nav = (dir: -1 | 1) => setCursor(mode === 'week' ? addDays(cursor, dir * 7) : addMonths(cursor, dir))
 
   return (
     <div className="card overflow-hidden mt-6">
       <div className="flex items-center justify-between flex-wrap gap-2 px-4 py-3 border-b border-line">
-        <b className="text-[14px]">📅 تسک‌های آینده<span className="text-[11.5px] text-faint font-normal"> · {faDigits(future.length)} مورد</span></b>
+        <b className="text-[14px]">📅 تقویم تسک‌ها<span className="text-[11.5px] text-faint font-normal"> · {faDigits(shownCount)} مورد</span></b>
         <div className="flex items-center gap-1.5">
-          {mode === 'month' && (
-            <>
-              <button className="btn btn-ghost !px-2 !py-1 text-[12px]" onClick={() => setCursor(addMonths(cursor, -1))}>›</button>
-              <span className="text-[12.5px] font-semibold min-w-[110px] text-center">{FA_MONTHS[cm! - 1]} {faDigits(cy!)}</span>
-              <button className="btn btn-ghost !px-2 !py-1 text-[12px]" onClick={() => setCursor(addMonths(cursor, 1))}>‹</button>
-            </>
-          )}
+          <button className="btn btn-ghost !px-2 !py-1 text-[12px]" onClick={() => nav(-1)} title="قبلی">›</button>
+          <span className="text-[12.5px] font-semibold min-w-[110px] text-center">
+            {mode === 'month'
+              ? `${FA_MONTHS[cm! - 1]} ${faDigits(cy!)}`
+              : `${weekdayOf(weekStart)} ${faDigits(formatJalali(weekStart, false))} تا ${faDigits(formatJalali(weekDays[6]!, false))}`}
+          </span>
+          <button className="btn btn-ghost !px-2 !py-1 text-[12px]" onClick={() => nav(1)} title="بعدی">‹</button>
+          <button className="btn btn-ghost !py-1 !px-2 text-[11.5px]" onClick={() => setCursor(today)}>امروز</button>
           <button className={`btn !py-1 !px-3 text-[12px] ${mode === 'week' ? 'btn-primary' : ''}`} onClick={() => setMode('week')}>هفته</button>
           <button className={`btn !py-1 !px-3 text-[12px] ${mode === 'month' ? 'btn-primary' : ''}`} onClick={() => setMode('month')}>ماه</button>
         </div>
@@ -304,10 +327,11 @@ function UpcomingCalendar({ tasks, today }: { tasks: Task[]; today: string }) {
 
       {mode === 'week' ? (
         <div className="grid sm:grid-cols-7 grid-cols-1 divide-y sm:divide-y-0 sm:divide-x divide-[color:var(--b-line)] divide-x-reverse">
-          {Array.from({ length: 7 }, (_, i) => addDays(today, i + 1)).map((d) => {
+          {weekDays.map((d) => {
             const list = byDate.get(d) ?? []
+            const isToday = d === today
             return (
-              <div key={d} className="p-2 min-h-[110px] bg-surface">
+              <div key={d} className={`p-2 min-h-[110px] ${isToday ? 'bg-[color:var(--b-accent-soft)]' : 'bg-surface'}`}>
                 <div className="text-[11.5px] font-semibold mb-1.5 text-center">
                   <div>{weekdayOf(d)}</div>
                   <div className="text-faint font-normal tabular-nums">{faDigits(formatJalali(d, false))}</div>
@@ -331,12 +355,11 @@ function UpcomingCalendar({ tasks, today }: { tasks: Task[]; today: string }) {
             {Array.from({ length: monthLeadingBlanks(cursor) }).map((_, i) => (
               <div key={`e${i}`} className="min-h-[86px] border-b border-e border-line bg-surface-2/40" />
             ))}
-            {monthDays(cursor).map((d) => {
+            {monthList.map((d) => {
               const list = byDate.get(d) ?? []
               const isToday = d === today
-              const past = d < today
               return (
-                <div key={d} className={`min-h-[86px] border-b border-e border-line p-1 ${past ? 'opacity-45' : ''} ${isToday ? 'bg-[color:var(--b-accent-soft)]' : ''}`}>
+                <div key={d} className={`min-h-[86px] border-b border-e border-line p-1 ${isToday ? 'bg-[color:var(--b-accent-soft)]' : ''}`}>
                   <div className="text-[11px] text-muted tabular-nums mb-1" style={isToday ? { color: 'var(--b-accent)', fontWeight: 700 } : undefined}>
                     {faDigits(Number(d.split('-')[2]))}
                   </div>

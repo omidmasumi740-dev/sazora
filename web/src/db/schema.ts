@@ -1,5 +1,6 @@
 import Dexie, { type EntityTable, type Table } from 'dexie'
 import { applyBackupProfile, readBackupProfile } from '../lib/profile'
+import type { PreserveKeys } from '../lib/syncState'
 
 /* ============================================================
    مدل‌های داده — اپ «بُنا»
@@ -294,15 +295,29 @@ export interface BookSession {
   createdAt: number
 }
 
-/** تراکنش شخصی — دریافتی/پرداختی/سرمایه‌گذاری/برداشت از سرمایه */
+/** تراکنش شخصی — دریافتی/پرداختی/سرمایه‌گذاری/برداشت/انتقال بین صندوق‌ها */
 export interface Transaction {
   id?: number
-  type: 'income' | 'expense' | 'invest' | 'withdraw'
+  type: 'income' | 'expense' | 'invest' | 'withdraw' | 'transfer'
   category: string
   amount: number // تومان
   /** تاریخ شمسی */
   date: string
+  /** صندوقی که پول در/از آن حرکت کرده (برای انتقال: مبدأ) */
+  fundId?: number
+  /** صندوق مقصد — فقط برای انتقال */
+  toFundId?: number
   note?: string
+  createdAt: number
+}
+
+/** صندوق/کیف پول — نقد، بانک، تنخواه، تنخواه پروژه… */
+export interface Fund {
+  id?: number
+  name: string
+  kind: 'cash' | 'bank' | 'petty' | 'project' | 'other'
+  /** موجودی اولیه (تومان) */
+  openingBalance?: number
   createdAt: number
 }
 
@@ -465,6 +480,7 @@ export class BanaDB extends Dexie {
   measurements!: EntityTable<Measurement, 'id'>
   transactions!: EntityTable<Transaction, 'id'>
   budgets!: EntityTable<Budget, 'category'>
+  funds!: EntityTable<Fund, 'id'>
   assets!: EntityTable<Asset, 'id'>
   prices!: EntityTable<PriceCache, 'id'>
   goals!: EntityTable<Goal, 'id'>
@@ -573,6 +589,26 @@ export class BanaDB extends Dexie {
           /* ignore */
         }
       })
+    // نسخه ۱۷: صندوق/کیف پول (نقد، بانک، تنخواه…) — تراکنش‌های قبلی به صندوق «نقد» منتقل می‌شوند
+    this.version(17)
+      .stores({
+        funds: '++id, name, createdAt',
+        transactions: '++id, type, date, category, createdAt, fundId, toFundId',
+      })
+      .upgrade(async (tx) => {
+        const fundId = await tx.table('funds').add({
+          name: 'نقد',
+          kind: 'cash',
+          openingBalance: 0,
+          createdAt: Date.now(),
+        })
+        await tx
+          .table('transactions')
+          .toCollection()
+          .modify((t: { fundId?: number }) => {
+            if (t.fundId == null) t.fundId = fundId as number
+          })
+      })
   }
 }
 
@@ -597,6 +633,7 @@ export async function wipeAll() {
       db.measurements,
       db.transactions,
       db.budgets,
+      db.funds,
       db.assets,
       db.prices,
       db.goals,
@@ -627,6 +664,7 @@ export async function wipeAll() {
         db.measurements.clear(),
         db.transactions.clear(),
         db.budgets.clear(),
+        db.funds.clear(),
         db.assets.clear(),
         db.prices.clear(),
         db.goals.clear(),
@@ -700,6 +738,7 @@ export async function exportAll() {
   const measurements = await readTableChunked(db.measurements as unknown as Table<{ id?: number }, number>)
   const transactions = await readTableChunked(db.transactions as unknown as Table<{ id?: number }, number>)
   const budgets = await db.budgets.toArray()
+  const funds = await db.funds.toArray()
   const assets = await readTableChunked(db.assets as unknown as Table<{ id?: number }, number>)
   const prices = await db.prices.toArray()
   await yieldToUI()
@@ -720,7 +759,7 @@ export async function exportAll() {
     version: 14,
     exportedAt: new Date().toISOString(),
     profile: readBackupProfile(),
-    data: { spaces, projects, tasks, workers, attendances, payments, financeEntries, stages, projectPhotos, dayLogs, rateItems, measurements, transactions, budgets, assets, prices, goals, goalItems, habits, habitLogs, workoutDays, bodyMetrics, progressPhotos, workoutPlans, books: booksSafe, bookSessions },
+    data: { spaces, projects, tasks, workers, attendances, payments, financeEntries, stages, projectPhotos, dayLogs, rateItems, measurements, transactions, budgets, funds, assets, prices, goals, goalItems, habits, habitLogs, workoutDays, bodyMetrics, progressPhotos, workoutPlans, books: booksSafe, bookSessions },
   }
 }
 
@@ -747,6 +786,18 @@ interface IdRow {
   id?: number | string
 }
 
+/**
+ * صندوق پیش‌فرض برای تراکنش‌هایی که از صفحهٔ مالی ثبت نمی‌شوند
+ * (پیامک بانکی، ثبت سریع، دفتر پروژه، دستمزد…)
+ */
+export async function defaultFundId(): Promise<number | undefined> {
+  try {
+    return (await db.funds.orderBy('createdAt').first())?.id
+  } catch {
+    return undefined
+  }
+}
+
 export interface MergeStats {
   added: number
   updated: number
@@ -769,6 +820,7 @@ const ALL_TABLES = [
   db.measurements,
   db.transactions,
   db.budgets,
+  db.funds,
   db.assets,
   db.prices,
   db.goals,
@@ -787,6 +839,7 @@ async function mergeTable(
   table: Table<IdRow, number>,
   rows: unknown[] | undefined,
   overwrite = true,
+  preserve?: PreserveKeys,
 ): Promise<{ added: number; updated: number }> {
   if (!Array.isArray(rows) || rows.length === 0) return { added: 0, updated: 0 }
   const clean = rows.filter((r): r is IdRow => !!r && typeof r === 'object' && !Array.isArray(r))
@@ -799,12 +852,12 @@ async function mergeTable(
     const v = (r as Record<string, unknown>)[pkPath]
     return typeof v === 'number' || typeof v === 'string' ? v : undefined
   }
-  const toWrite = overwrite
-    ? clean
-    : clean.filter((r) => {
-        const k = keyOf(r)
-        return k === undefined || !existing.has(k)
-      })
+  const toWrite = clean.filter((r) => {
+    const k = keyOf(r)
+    /* رکوردهای دارای تغییر محلیِ ارسال‌نشده با نسخهٔ ابری بازنویسی نمی‌شوند */
+    if (preserve?.all || (k !== undefined && preserve?.keys.includes(k))) return false
+    return overwrite || k === undefined || !existing.has(k)
+  })
   let added = 0
   let updated = 0
   for (const r of toWrite) {
@@ -819,6 +872,40 @@ async function mergeTable(
   return { added, updated }
 }
 
+type TablePair = [string, Table<IdRow, number>, unknown[] | undefined]
+
+function tablePairs(d: Record<string, unknown[]> | undefined): TablePair[] {
+  return [
+    ['spaces', db.spaces as unknown as Table<IdRow, number>, d?.spaces],
+    ['projects', db.projects as unknown as Table<IdRow, number>, d?.projects],
+    ['tasks', db.tasks as unknown as Table<IdRow, number>, d?.tasks],
+    ['workers', db.workers as unknown as Table<IdRow, number>, d?.workers],
+    ['attendances', db.attendances as unknown as Table<IdRow, number>, d?.attendances],
+    ['payments', db.payments as unknown as Table<IdRow, number>, d?.payments],
+    ['financeEntries', db.financeEntries as unknown as Table<IdRow, number>, d?.financeEntries],
+    ['stages', db.stages as unknown as Table<IdRow, number>, d?.stages],
+    ['projectPhotos', db.projectPhotos as unknown as Table<IdRow, number>, d?.projectPhotos],
+    ['dayLogs', db.dayLogs as unknown as Table<IdRow, number>, d?.dayLogs],
+    ['rateItems', db.rateItems as unknown as Table<IdRow, number>, d?.rateItems],
+    ['measurements', db.measurements as unknown as Table<IdRow, number>, d?.measurements],
+    ['transactions', db.transactions as unknown as Table<IdRow, number>, d?.transactions],
+    ['budgets', db.budgets as unknown as Table<IdRow, number>, d?.budgets],
+    ['funds', db.funds as unknown as Table<IdRow, number>, d?.funds],
+    ['assets', db.assets as unknown as Table<IdRow, number>, d?.assets],
+    ['prices', db.prices as unknown as Table<IdRow, number>, d?.prices],
+    ['goals', db.goals as unknown as Table<IdRow, number>, d?.goals],
+    ['goalItems', db.goalItems as unknown as Table<IdRow, number>, d?.goalItems],
+    ['habits', db.habits as unknown as Table<IdRow, number>, d?.habits],
+    ['habitLogs', db.habitLogs as unknown as Table<IdRow, number>, d?.habitLogs],
+    ['workoutDays', db.workoutDays as unknown as Table<IdRow, number>, d?.workoutDays],
+    ['bodyMetrics', db.bodyMetrics as unknown as Table<IdRow, number>, d?.bodyMetrics],
+    ['progressPhotos', db.progressPhotos as unknown as Table<IdRow, number>, d?.progressPhotos],
+    ['workoutPlans', db.workoutPlans as unknown as Table<IdRow, number>, d?.workoutPlans],
+    ['books', db.books as unknown as Table<IdRow, number>, d?.books],
+    ['bookSessions', db.bookSessions as unknown as Table<IdRow, number>, d?.bookSessions],
+  ]
+}
+
 /**
  * ادغام بکاپ با داده‌های فعلی — بدون پاک‌کردن چیزی.
  * overwrite=false فقط رکوردهای غایب را اضافه می‌کند و نسخهٔ محلی رکوردهای موجود را نگه می‌دارد
@@ -826,46 +913,16 @@ async function mergeTable(
  */
 export async function mergeAll(
   payload: unknown,
-  opts: { overwrite?: boolean } = {},
+  opts: { overwrite?: boolean; preserveKeys?: Record<string, PreserveKeys | undefined> } = {},
 ): Promise<MergeStats> {
   const overwrite = opts.overwrite !== false
   const p = payload as { app?: string; data?: Record<string, unknown[]>; profile?: unknown }
   if (!p || p.app !== 'sazora' || !p.data) throw new Error('invalid-backup')
-  const d = p.data
   const stats: MergeStats = { added: 0, updated: 0, tables: {} }
 
-  const pairs: Array<[string, Table<IdRow, number>, unknown[] | undefined]> = [
-    ['spaces', db.spaces as unknown as Table<IdRow, number>, d.spaces],
-    ['projects', db.projects as unknown as Table<IdRow, number>, d.projects],
-    ['tasks', db.tasks as unknown as Table<IdRow, number>, d.tasks],
-    ['workers', db.workers as unknown as Table<IdRow, number>, d.workers],
-    ['attendances', db.attendances as unknown as Table<IdRow, number>, d.attendances],
-    ['payments', db.payments as unknown as Table<IdRow, number>, d.payments],
-    ['financeEntries', db.financeEntries as unknown as Table<IdRow, number>, d.financeEntries],
-    ['stages', db.stages as unknown as Table<IdRow, number>, d.stages],
-    ['projectPhotos', db.projectPhotos as unknown as Table<IdRow, number>, d.projectPhotos],
-    ['dayLogs', db.dayLogs as unknown as Table<IdRow, number>, d.dayLogs],
-    ['rateItems', db.rateItems as unknown as Table<IdRow, number>, d.rateItems],
-    ['measurements', db.measurements as unknown as Table<IdRow, number>, d.measurements],
-    ['transactions', db.transactions as unknown as Table<IdRow, number>, d.transactions],
-    ['budgets', db.budgets as unknown as Table<IdRow, number>, d.budgets],
-    ['assets', db.assets as unknown as Table<IdRow, number>, d.assets],
-    ['prices', db.prices as unknown as Table<IdRow, number>, d.prices],
-    ['goals', db.goals as unknown as Table<IdRow, number>, d.goals],
-    ['goalItems', db.goalItems as unknown as Table<IdRow, number>, d.goalItems],
-    ['habits', db.habits as unknown as Table<IdRow, number>, d.habits],
-    ['habitLogs', db.habitLogs as unknown as Table<IdRow, number>, d.habitLogs],
-    ['workoutDays', db.workoutDays as unknown as Table<IdRow, number>, d.workoutDays],
-    ['bodyMetrics', db.bodyMetrics as unknown as Table<IdRow, number>, d.bodyMetrics],
-    ['progressPhotos', db.progressPhotos as unknown as Table<IdRow, number>, d.progressPhotos],
-    ['workoutPlans', db.workoutPlans as unknown as Table<IdRow, number>, d.workoutPlans],
-    ['books', db.books as unknown as Table<IdRow, number>, d.books],
-    ['bookSessions', db.bookSessions as unknown as Table<IdRow, number>, d.bookSessions],
-  ]
-
   await db.transaction('rw', ALL_TABLES as unknown as Table[], async () => {
-    for (const [name, table, rows] of pairs) {
-      const r = await mergeTable(table, rows, overwrite)
+    for (const [name, table, rows] of tablePairs(p.data)) {
+      const r = await mergeTable(table, rows, overwrite, opts.preserveKeys?.[name])
       stats.tables[name] = r
       stats.added += r.added
       stats.updated += r.updated
@@ -878,6 +935,33 @@ export async function mergeAll(
 /** ادغام «فقط افزودن» — رکوردهای هم‌شناسهٔ محلی دست نمی‌خورند (نسخهٔ ابری قدیمی‌تر) */
 export async function mergeMissingAll(payload: unknown): Promise<MergeStats> {
   return mergeAll(payload, { overwrite: false })
+}
+
+/**
+ * جایگزینی دقیق جدول‌هایی که در بکاپ آمده‌اند (هم‌رفتار با همگام‌سازی موبایل).
+ * حذف‌های دستگاه دیگر هم اعمال می‌شوند؛ جدول‌هایی که در فایل نیستند دست‌نخورده می‌مانند.
+ * «books» مستثنی است چون فایل/جلد کتاب‌ها در بکاپ نیست و جایگزینی آن‌ها را پاک می‌کرد.
+ */
+export async function replaceTablesFromPayload(payload: unknown): Promise<{ tables: string[]; rows: number }> {
+  const p = payload as { app?: string; data?: Record<string, unknown[]> }
+  if (!p || p.app !== 'sazora' || !p.data) throw new Error('invalid-backup')
+  const present = tablePairs(p.data).filter(
+    ([name, , rows]) => name !== 'books' && Array.isArray(rows),
+  )
+  let total = 0
+  await db.transaction('rw', ALL_TABLES as unknown as Table[], async () => {
+    for (const [, table, rows] of present) {
+      await table.clear()
+      const clean = (rows as unknown[]).filter(
+        (r): r is IdRow => !!r && typeof r === 'object' && !Array.isArray(r),
+      )
+      if (clean.length) {
+        await table.bulkPut(clean)
+        total += clean.length
+      }
+    }
+  })
+  return { tables: present.map(([name]) => name), rows: total }
 }
 
 /** جایگزینی کامل — پاک‌سازی و نوشتن بکاپ (رفتار قدیمی) */
@@ -902,6 +986,7 @@ export async function replaceAll(payload: unknown) {
       db.measurements,
       db.transactions,
       db.budgets,
+      db.funds,
       db.assets,
       db.prices,
       db.goals,
@@ -932,6 +1017,7 @@ export async function replaceAll(payload: unknown) {
         db.measurements.clear(),
         db.transactions.clear(),
         db.budgets.clear(),
+        db.funds.clear(),
         db.assets.clear(),
         db.prices.clear(),
         db.goals.clear(),
@@ -965,6 +1051,7 @@ export async function replaceAll(payload: unknown) {
       if (data.transactions?.length)
         await db.transactions.bulkAdd(data.transactions as Transaction[])
       if (data.budgets?.length) await db.budgets.bulkAdd(data.budgets as Budget[])
+      if (data.funds?.length) await db.funds.bulkAdd(data.funds as Fund[])
       if (data.assets?.length) await db.assets.bulkAdd(data.assets as Asset[])
       if (data.prices?.length) await db.prices.bulkAdd(data.prices as PriceCache[])
       if (data.goals?.length) await db.goals.bulkAdd(data.goals as Goal[])

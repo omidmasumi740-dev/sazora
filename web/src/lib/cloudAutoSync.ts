@@ -3,12 +3,7 @@ import { AUTH_CHANGED, isLoggedIn } from './auth'
 import { CloudError, cloudBackup } from './cloudBackup'
 import { db } from '../db/schema'
 import { useSettings } from '../store/settings'
-import {
-  clearSyncDirty,
-  isSyncDirty,
-  markSyncDirty,
-  setSeenCloudStamp,
-} from './syncState'
+import { clearSyncDirty, isSyncDirty, markSyncDirty, readSyncDirtyKeys, setSeenCloudStamp } from './syncState'
 
 export const SYNC_OFFLINE = 'sazora:sync-offline'
 export const SYNC_NEED_KEY = 'sazora:sync-needkey'
@@ -44,12 +39,18 @@ export function trackSyncChanges(): void {
   tracked = true
   try {
     const observable = db as unknown as {
-      on?: (event: string, cb: (changes: Array<{ table?: { name?: string } }>) => void) => void
+      on?: (
+        event: string,
+        cb: (changes: Array<{ table?: { name?: string }; key?: number | string }>) => void,
+      ) => void
     }
     observable.on?.('changes', (changes) => {
       if (Date.now() < suppressUntil) return
-      if (!changes.some((c) => c.table?.name && c.table.name !== 'autoBackups')) return
-      markSyncDirty()
+      const relevant = changes.filter((c) => c.table?.name && c.table.name !== 'autoBackups')
+      if (!relevant.length) return
+      markSyncDirty(
+        relevant.map((c) => ({ table: String(c.table?.name), key: c.key })),
+      )
       clearTimeout(debounceTimer)
       debounceTimer = window.setTimeout(() => void syncNow(), CHANGE_DEBOUNCE_MS)
     })
@@ -103,16 +104,15 @@ export async function syncNow(opts: { force?: boolean } = {}): Promise<SyncResul
   lastRun = Date.now()
   try {
     const dirtyBefore = isSyncDirty()
+    const preserveKeys = dirtyBefore ? readSyncDirtyKeys() : undefined
     let cloudEmpty = false
     suppressUntil = Date.now() + 5000
 
-    if (dirtyBefore) {
-      const up = await uploadLocal()
-      if (up !== 'ok') return up
-    }
-
+    /* همیشه اول نسخهٔ ابری خوانده و در دادهٔ محلی اعمال می‌شود؛
+       اگر تغییر محلی ارسال‌نشده باشد، همان رکوردها محافظت می‌شوند
+       تا تغییرات هم‌زمان دستگاه دیگر (ویندوز/موبایل) گم نشود. */
     try {
-      await cloudBackup.merge_latest()
+      await cloudBackup.merge_latest(undefined, { preserveKeys })
     } catch (err) {
       if (err instanceof CloudError) {
         if (err.code === 'offline' || err.code === 'timeout') {
@@ -140,8 +140,8 @@ export async function syncNow(opts: { force?: boolean } = {}): Promise<SyncResul
       }
     }
 
-    /* اولین‌بار است و ابر خالی است — همین داده‌های محلی را بالا بفرست */
-    if (cloudEmpty && !dirtyBefore) {
+    /* تغییرات محلی (یا اولین‌بار با ابر خالی) بالا می‌رود */
+    if (dirtyBefore || cloudEmpty) {
       const up = await uploadLocal()
       if (up !== 'ok') return up
     }

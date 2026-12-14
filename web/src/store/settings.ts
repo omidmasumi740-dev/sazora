@@ -71,7 +71,7 @@ interface Settings {
   setAutoUpdate: (v: boolean) => void
   setBackupDir: (p: string) => void
   setUpdateDir: (p: string) => void
-  /** بکاپ خودکار ابری — پیش‌فرض خاموش */
+  /** همگام‌سازی خودکار ابری — پیش‌فرض روشن */
   autoCloudBackup: boolean
   setAutoCloudBackup: (v: boolean) => void
 }
@@ -91,7 +91,7 @@ export const useSettings = create<Settings>()(
       autoUpdate: true,
       backupDir: '',
       updateDir: '',
-      autoCloudBackup: false,
+      autoCloudBackup: true,
 
       setLang: (lang) => {
         set({ lang })
@@ -132,13 +132,15 @@ export const useSettings = create<Settings>()(
     }),
     {
       name: 'sazora-settings',
-      version: 3,
+      version: 4,
       migrate: (persisted, version) => {
         const state = persisted as Partial<Settings>
         // نسخهٔ قدیمی تم طلاییِ پیش‌فرض را داشت؛ یک‌بار به هویت نارنجی SAZORA منتقل شود
         if (version < 2 && (!state.accent || state.accent === 'gold')) state.accent = 'orange'
         // گزینهٔ به‌روزرسانی خودکار تازه اضافه شده؛ برای نصب‌های قبلی روشن شود
         if (version < 3 && state.autoUpdate === false) state.autoUpdate = true
+        // همگام‌سازی ابری از این نسخه اجباری است؛ نصب‌های قدیمی هم یک‌بار روشن می‌شوند
+        if (version < 4) state.autoCloudBackup = true
         return state as Settings
       },
     },

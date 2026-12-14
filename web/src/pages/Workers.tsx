@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { db, type Worker, type Attendance, type Payment, type DayLog, type Stage, type Project } from '../db/schema'
+import { db, defaultFundId, type Worker, type Attendance, type Payment, type DayLog, type Stage, type Project } from '../db/schema'
 import {
   FA_MONTHS,
   addDays,
@@ -17,7 +17,8 @@ import {
   weekdayOf,
   weekDays,
 } from '../lib/jalali'
-import { faDigits, groupDigits, downloadJSON, hours as fmtHours } from '../lib/format'
+import { faDigits, groupDigits, hours as fmtHours } from '../lib/format'
+import { downloadJSON } from '../lib/download'
 import { compressImage } from '../lib/photos'
 import { requireLogin } from '../lib/auth'
 import { Chip, EmptyState, Field, TextInput, NumberInput, ExportMenu } from '../ui/components'
@@ -1124,6 +1125,7 @@ function PaymentForm({ workers, defaultDate }: { workers: Worker[]; defaultDate:
       category: category.trim() || 'دستمزد',
       amount: Math.round(amt),
       date: payDate,
+      fundId: await defaultFundId(),
       note: `پرداخت به ${workerName}${trimmedNote ? ` — ${trimmedNote}` : ''} [pay:${paymentId}]`,
       createdAt: Date.now(),
     })
@@ -1872,6 +1874,7 @@ function WorkerDetailModal({ workerId, onClose }: { workerId: number; onClose: (
       category: 'دستمزد',
       amount: balance,
       date: todayJalali(),
+      fundId: await defaultFundId(),
       note: `تصفیه حساب ${worker.name} [pay:${payId}]`,
       createdAt: Date.now(),
     })

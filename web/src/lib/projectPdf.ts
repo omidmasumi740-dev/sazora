@@ -12,7 +12,8 @@ import type {
   RateItem,
   Measurement,
 } from '../db/schema'
-import { groupDigits, tomanShort, faDigits, groupDecimal, downloadJSON } from './format'
+import { groupDigits, tomanShort, faDigits, groupDecimal } from './format'
+import { downloadJSON } from './download'
 import { requireLogin } from './auth'
 
 /* ============================================================

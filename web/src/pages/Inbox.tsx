@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { db, type Priority, type Transaction } from '../db/schema'
+import { db, defaultFundId, type Priority, type Transaction } from '../db/schema'
 import { todayJalali, addDays, formatJalali, weekdayOf, isValidJalali } from '../lib/jalali'
 import { faDigits, groupDigits } from '../lib/format'
 import { DatePicker } from '../ui/datepicker'
@@ -279,6 +279,7 @@ function TxForm({ today }: { today: string }) {
       category: category.trim(),
       amount: num,
       date: d,
+      fundId: await defaultFundId(),
       note: note.trim() || undefined,
       createdAt: Date.now(),
     })

@@ -10,9 +10,9 @@
    - توکن‌ها هرگز لاگ نمی‌شوند؛ کلید فقط publishable است
    ============================================================ */
 import JSZip from 'jszip'
-import { db, exportAll, importAll, mergeMissingAll, type MergeStats } from '../db/schema'
+import { db, exportAll, mergeAll, mergeMissingAll, replaceTablesFromPayload, type MergeStats } from '../db/schema'
 import { addLocalSnapshot } from './autoBackup'
-import { clearSyncDirty, seenCloudStamp, setSeenCloudStamp } from './syncState'
+import { clearSyncDirty, seenCloudStamp, setSeenCloudStamp, type PreserveKeys } from './syncState'
 import { useSettings } from '../store/settings'
 import { AuthError, getAccessToken, getCurrentUser, isLoggedIn } from './auth'
 import { isAdminEmail } from './admin'
@@ -105,6 +105,7 @@ const DATA_TABLES = [
   'measurements',
   'transactions',
   'budgets',
+  'funds',
   'assets',
   'prices',
   'goals',
@@ -591,21 +592,32 @@ export class CloudBackupService {
   }
 
   /**
- * ادغام جدیدترین نسخهٔ ابری با داده‌های محلی (بدون پاک‌کردن).
- * - نسخه‌ای که همین دستگاه آخرین بار دیده/آپلود کرده دوباره اعمال نمی‌شود
- *   (وگرنه تغییرات محلیِ آپلودنشده با نسخهٔ قبلی خودِ دستگاه بازنویسی می‌شد).
- * - نسخهٔ ابری جدیدتر: رکوردهای هم‌شناسه بازنویسی می‌شوند (آخرین نوشته برنده است).
- * - نسخهٔ ابری قدیمی‌تر (مثلاً آپلود دستگاه دیگر پیش از تغییرات محلی): فقط رکوردهای غایب اضافه می‌شوند.
+ * ادغام جدیدترین نسخهٔ ابری با داده‌های محلی.
+ * - نسخه‌ای که همین دستگاه آخرین بار دیده/آپلود کرده دوباره اعمال نمی‌شود.
+ * - نسخهٔ ابری جدیدتر بدون تغییر محلی: جایگزینی دقیق جدول‌ها (حذف‌ها هم منتقل می‌شوند).
+ * - نسخهٔ ابری جدیدتر با تغییر محلی: ادغام با محافظت از رکوردهای تغییرکردهٔ محلی.
+ * - نسخهٔ ابری قدیمی‌تر (آپلود دستگاه دیگر پیش از تغییرات محلی): فقط رکوردهای غایب اضافه می‌شوند.
  */
-  async merge_latest(passphrase?: string): Promise<{ from: CloudBackupItem; stats: MergeStats }> {
+  async merge_latest(
+    passphrase?: string,
+    opts: { preserveKeys?: Record<string, PreserveKeys | undefined> } = {},
+  ): Promise<{ from: CloudBackupItem; stats: MergeStats }> {
     const { from, payload } = await this.read_latest(passphrase)
     const seen = seenCloudStamp()
     if (seen && from.stamp === seen) {
       return { from, stats: { added: 0, updated: 0, tables: {} } }
     }
-    const overwrite = !seen || from.stamp > seen
-    const stats = overwrite ? await importAll(payload) : await mergeMissingAll(payload)
-    if (overwrite) applyBackupProfile(payload.profile)
+    const newer = !seen || from.stamp > seen
+    const preserve = opts.preserveKeys
+    const hasPreserve = !!preserve && Object.keys(preserve).length > 0
+    let stats: MergeStats
+    if (!newer) stats = await mergeMissingAll(payload)
+    else if (hasPreserve) stats = await mergeAll(payload, { overwrite: true, preserveKeys: preserve })
+    else {
+      await replaceTablesFromPayload(payload)
+      stats = { added: 0, updated: 0, tables: {} }
+    }
+    if (newer && !preserve?.profile?.all) applyBackupProfile(payload.profile)
     setSeenCloudStamp(from.stamp)
     notify()
     return { from, stats }

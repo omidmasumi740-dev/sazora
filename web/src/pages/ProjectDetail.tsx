@@ -4,6 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import {
   db,
+  defaultFundId,
   type Task,
   type Worker,
   type Attendance,
@@ -1063,6 +1064,7 @@ function FinanceTab({
       category,
       amount: Math.round(amt),
       date: entryDate,
+      fundId: await defaultFundId(),
       note: `${desc.trim() || category} (پروژه: ${pname}) [projEntry:${entryId}]`,
       createdAt: Date.now(),
     })

@@ -2,9 +2,10 @@ import { Fragment, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { db, type Transaction, type Asset } from '../db/schema'
+import { db, type Transaction, type Asset, type Fund } from '../db/schema'
 import { todayJalali, startOfMonth, endOfMonth, addMonths, FA_MONTHS, formatJalali, weekdayOf, isValidJalali } from '../lib/jalali'
 import { faDigits, groupDigits, groupDecimal, roi } from '../lib/format'
+import { FUND_KINDS, fundKindMeta, fundStats } from '../lib/funds'
 import {
   SYMBOLS,
   PRICE_REFRESH_MS,
@@ -27,7 +28,9 @@ import { CategoryPicker } from '../ui/categoryPicker'
 import { DatePicker } from '../ui/datepicker'
 import { groupOfType, useTxCats } from '../lib/categories'
 
-type TxType = 'income' | 'expense' | 'invest' | 'withdraw'
+type TxType = Transaction['type']
+/** انواعی که از فرم «تراکنش جدید» قابل ثبت‌اند — انتقال فرم جدا دارد */
+const ADD_TX_TYPES: TxType[] = ['income', 'expense', 'invest', 'withdraw']
 
 interface TxCats {
   income: string[]
@@ -158,6 +161,7 @@ export default function FinancePage() {
           if (end > 0) seen.add(note.slice(at + 11, end))
         }
         const rows: Array<Omit<Transaction, 'id'>> = []
+        const fundId = (await db.funds.orderBy('createdAt').first())?.id
         for (const e of entries) {
           if (e.id == null || seen.has(String(e.id))) continue
           rows.push({
@@ -165,6 +169,7 @@ export default function FinancePage() {
             category: e.category,
             amount: e.amount,
             date: e.date,
+            fundId,
             note: `${e.description || e.category} (پروژه) [projEntry:${e.id}]`,
             createdAt: Date.now(),
           })
@@ -1252,6 +1257,127 @@ const TX_META: Record<TxType, { label: string; icon: string; color: string; sign
   expense: { label: 'پرداختی', icon: '🧾', color: 'var(--b-red)', sign: '−' },
   invest: { label: 'سرمایه‌گذاری', icon: '📈', color: 'var(--b-red)', sign: '−' },
   withdraw: { label: 'برداشت', icon: '💸', color: 'var(--b-green)', sign: '+' },
+  transfer: { label: 'انتقال', icon: '⇄', color: 'var(--b-accent)', sign: '' },
+}
+
+/* ============================================================
+   صندوق‌ها — نقد / بانک / تنخواه / صندوق پروژه
+   انتقال بین صندوق‌ها در درآمد و سود شمرده نمی‌شود
+   ============================================================ */
+function FundsBar({
+  funds,
+  rows,
+  usedIds,
+  onTransfer,
+}: {
+  funds: Fund[]
+  rows: ReturnType<typeof fundStats>
+  usedIds: Set<number>
+  onTransfer: (fundId: number) => void
+}) {
+  const [showForm, setShowForm] = useState(false)
+  const [editId, setEditId] = useState<number | null>(null)
+  const [name, setName] = useState('')
+  const [kind, setKind] = useState<Fund['kind']>('petty')
+  const [opening, setOpening] = useState('')
+
+  function startAdd() {
+    setEditId(null); setName(''); setKind('petty'); setOpening(''); setShowForm(true)
+  }
+  function startEdit(f: Fund) {
+    setEditId(f.id ?? null); setName(f.name); setKind(f.kind)
+    setOpening(f.openingBalance ? String(f.openingBalance) : ''); setShowForm(true)
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault()
+    const n = name.trim()
+    if (!n) return
+    const ob = Math.round(Number(opening) || 0)
+    if (editId != null) await db.funds.update(editId, { name: n, kind, openingBalance: ob })
+    else await db.funds.add({ name: n, kind, openingBalance: ob, createdAt: Date.now() })
+    setShowForm(false)
+  }
+
+  async function remove(f: Fund) {
+    if (!f.id) return
+    if (usedIds.has(f.id)) {
+      window.alert('این صندوق تراکنش دارد؛ برای حذف، اول تراکنش‌هایش را جابه‌جا یا حذف کن.')
+      return
+    }
+    if (!window.confirm(`صندوق «${f.name}» حذف شود؟`)) return
+    await db.funds.delete(f.id)
+  }
+
+  const total = rows.reduce((s, r) => s + r.balance, 0)
+  return (
+    <div className="card p-3.5">
+      <div className="flex items-center justify-between gap-2 mb-2.5">
+        <b className="text-[13px]">👛 صندوق‌ها و کیف پول‌ها</b>
+        <div className="flex items-center gap-2">
+          <span className="text-[11.5px] text-muted">
+            موجودی کل:{' '}
+            <b className="tabular-nums" dir="ltr" style={{ color: total >= 0 ? 'var(--b-green)' : 'var(--b-red)' }}>
+              {groupDigits(total)}
+            </b>
+          </span>
+          <button type="button" className="btn !py-1 !px-2.5 text-[12px]" onClick={startAdd}>+ صندوق</button>
+        </div>
+      </div>
+      {showForm && (
+        <form onSubmit={save} className="grid sm:grid-cols-[1.4fr_1fr_1fr_auto] gap-2 items-end mb-3 p-3 rounded-xl border border-line bg-surface-2 b-pop">
+          <Field label="نام صندوق">
+            <TextInput value={name} onChange={(e) => setName(e.target.value)} placeholder="تنخواه" required />
+          </Field>
+          <Field label="نوع">
+            <select className="field" value={kind} onChange={(e) => setKind(e.target.value as Fund['kind'])}>
+              {FUND_KINDS.map((k) => (
+                <option key={k.key} value={k.key}>{k.icon} {k.label}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="موجودی اولیه">
+            <NumberInput value={opening} onChange={(n) => setOpening(n === 0 ? '' : String(n))} placeholder="0" />
+          </Field>
+          <div className="flex gap-1.5">
+            <button type="submit" className="btn btn-primary !py-2">{editId != null ? 'ذخیره' : 'افزودن'}</button>
+            <button type="button" className="btn" onClick={() => setShowForm(false)}>انصراف</button>
+          </div>
+        </form>
+      )}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+        {rows.length === 0 && (
+          <div className="text-[12px] text-faint">هنوز صندوقی نساخته‌ای — با «+ صندوق» شروع کن.</div>
+        )}
+        {rows.map((r) => {
+          const meta = fundKindMeta(r.kind)
+          const fund = funds.find((f) => f.id === r.id)
+          return (
+            <div key={r.id} className="rounded-xl border border-line bg-surface-2 p-2.5">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[12px] font-semibold truncate">{meta.icon} {r.name}</span>
+                <div className="flex items-center gap-1">
+                  <button type="button" className="text-faint hover:text-accent text-[11.5px]" title="انتقال" onClick={() => onTransfer(r.id)}>⇄</button>
+                  {fund && (
+                    <button type="button" className="text-faint hover:text-accent text-[11.5px]" title="ویرایش" onClick={() => startEdit(fund)}>✏️</button>
+                  )}
+                  {fund && (
+                    <button type="button" className="text-faint hover:text-[color:var(--b-red)] text-[11.5px]" title="حذف" onClick={() => remove(fund)}>🗑</button>
+                  )}
+                </div>
+              </div>
+              <div className="text-[15px] font-bold tabular-nums mt-1" dir="ltr" style={{ color: r.balance >= 0 ? 'var(--b-green)' : 'var(--b-red)' }}>
+                {groupDigits(r.balance)}
+              </div>
+              <div className="text-[10.5px] text-faint mt-0.5" dir="ltr">
+                +{groupDigits(r.inSum + r.transferIn)} / −{groupDigits(r.outSum + r.transferOut)}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
 }
 
 function Ledger() {
@@ -1262,6 +1388,17 @@ function Ledger() {
   const [amount, setAmount] = useState('')
   const [date, setDate] = useState(todayJalali())
   const [note, setNote] = useState('')
+  const [fundId, setFundId] = useState<number | null>(null)
+
+  // انتقال بین صندوق‌ها — درآمد/هزینه نیست، فقط مانده را جابه‌جا می‌کند
+  const [transfer, setTransfer] = useState<{
+    id?: number
+    fromId: number | null
+    toId: number | null
+    amount: string
+    date: string
+    note: string
+  } | null>(null)
 
   // فیلدهای اضافه سرمایه‌گذاری
   const [invKind, setInvKind] = useState<AssetKind>('gold')
@@ -1283,6 +1420,7 @@ function Ledger() {
   const [editAmount, setEditAmount] = useState('')
   const [editDate, setEditDate] = useState('')
   const [editNote, setEditNote] = useState('')
+  const [editFundId, setEditFundId] = useState<number | null>(null)
 
   const today = todayJalali()
   const mStart = startOfMonth(today)
@@ -1298,6 +1436,35 @@ function Ledger() {
     [],
     [] as Transaction[],
   )
+  const funds = useLiveQuery(() => db.funds.orderBy('createdAt').toArray(), [], [] as Fund[])
+  const fundRows = useMemo(() => fundStats(funds, allTx), [funds, allTx])
+  const fundName = (id?: number | null) => funds.find((f) => f.id === id)?.name ?? '—'
+  const usedFundIds = useMemo(() => {
+    const s = new Set<number>()
+    for (const x of allTx) {
+      if (x.fundId != null) s.add(x.fundId)
+      if (x.toFundId != null) s.add(x.toFundId)
+    }
+    return s
+  }, [allTx])
+
+  // صندوق پیش‌فرض — فقط یک‌بار و وقتی هیچ صندوقی وجود ندارد
+  useEffect(() => {
+    void (async () => {
+      try {
+        await db.transaction('rw', db.funds, async () => {
+          if ((await db.funds.count()) === 0) {
+            await db.funds.add({ name: 'نقد', kind: 'cash', openingBalance: 0, createdAt: Date.now() })
+          }
+        })
+      } catch {
+        /* ignore */
+      }
+    })()
+  }, [])
+  useEffect(() => {
+    if (fundId == null && funds.length > 0) setFundId(funds[0]!.id ?? null)
+  }, [funds, fundId])
 
   const mIn = monthTx.filter((x) => x.type === 'income').reduce((s, x) => s + x.amount, 0)
   const mOut = monthTx.filter((x) => x.type === 'expense').reduce((s, x) => s + x.amount, 0)
@@ -1346,6 +1513,7 @@ function Ledger() {
       let inSum = 0
       let outSum = 0
       for (const it of items) {
+        if (it.type === 'transfer') continue
         if (it.type === 'income' || it.type === 'withdraw') inSum += it.amount
         else outSum += it.amount
       }
@@ -1372,6 +1540,7 @@ function Ledger() {
         category: cat,
         amount: total,
         date: d,
+        fundId: fundId ?? undefined,
         note: note.trim() || `خرید ${invTitle.trim()}`,
         createdAt: Date.now(),
       })
@@ -1397,10 +1566,41 @@ function Ledger() {
       category,
       amount: Math.round(amt),
       date: d,
+      fundId: fundId ?? undefined,
       note: note.trim() || undefined,
       createdAt: Date.now(),
     })
     setAmount(''); setNote(''); setOpen(false)
+  }
+
+  /** ثبت یا ویرایش انتقال بین دو صندوق */
+  async function submitTransfer(e: FormEvent) {
+    e.preventDefault()
+    if (!transfer) return
+    const amt = Number(transfer.amount)
+    if (!transfer.fromId || !transfer.toId || transfer.fromId === transfer.toId || !amt || amt <= 0) return
+    const d = transfer.date || today
+    if (!isValidJalali(d)) {
+      window.alert('تاریخ معتبر نیست — از تقویم انتخاب کن.')
+      return
+    }
+    const row = {
+      type: 'transfer' as const,
+      category: 'انتقال',
+      amount: Math.round(amt),
+      date: d,
+      fundId: transfer.fromId,
+      toFundId: transfer.toId,
+      note: transfer.note.trim() || undefined,
+    }
+    if (transfer.id) {
+      await db.transactions.update(transfer.id, row)
+    } else {
+      const from = fundRows.find((s) => s.id === transfer.fromId)
+      if (from && amt > from.balance && !window.confirm(`ماندهٔ «${from.name}» ${groupDigits(from.balance)} تومان است؛ این انتقال آن را منفی می‌کند. ادامه بدهم؟`)) return
+      await db.transactions.add({ ...row, createdAt: Date.now() })
+    }
+    setTransfer(null)
   }
 
   async function remove(id?: number) {
@@ -1421,12 +1621,24 @@ function Ledger() {
 
   /** شروع ویرایش یک تراکنش */
   function startEdit(tx: Transaction) {
+    if (tx.type === 'transfer') {
+      setTransfer({
+        id: tx.id,
+        fromId: tx.fundId ?? null,
+        toId: tx.toFundId ?? null,
+        amount: String(tx.amount),
+        date: tx.date,
+        note: tx.note ?? '',
+      })
+      return
+    }
     setEditingTx(tx)
     setEditType(tx.type)
     setEditCategory(tx.category)
     setEditAmount(String(tx.amount))
     setEditDate(tx.date)
     setEditNote(tx.note ?? '')
+    setEditFundId(tx.fundId ?? null)
   }
 
   /** ذخیره ویرایش تراکنش */
@@ -1448,6 +1660,7 @@ function Ledger() {
       category: editCategory.trim() || 'سایر',
       amount: Math.round(amt),
       date: editDate || today,
+      fundId: editFundId ?? undefined,
       note: editNote.trim() || undefined,
     })
     setEditingTx(null)
@@ -1458,6 +1671,14 @@ function Ledger() {
 
   return (
     <div className="space-y-4">
+      <FundsBar
+        funds={funds}
+        rows={fundRows}
+        usedIds={usedFundIds}
+        onTransfer={(id) =>
+          setTransfer({ fromId: id, toId: null, amount: '', date: todayJalali(), note: '' })
+        }
+      />
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <div className="card p-3.5 text-center">
           <div className="text-[11.5px] text-muted">{t('finance.monthIn')}</div>
@@ -1493,6 +1714,10 @@ function Ledger() {
                   تاریخ: x.date,
                   نوع: TX_META[x.type]?.label ?? x.type,
                   دسته: x.category,
+                  صندوق:
+                    x.type === 'transfer'
+                      ? `${fundName(x.fundId)} → ${fundName(x.toFundId)}`
+                      : fundName(x.fundId),
                   مبلغ: x.amount,
                   توضیح: x.note ?? '',
                 }))}
@@ -1512,7 +1737,7 @@ function Ledger() {
                 <div className="sm:col-span-2">
                   <Field label={t('projects.entryType')}>
                     <div className="flex gap-2 flex-wrap">
-                      {(Object.keys(TX_META) as TxType[]).map((k) => (
+                      {ADD_TX_TYPES.map((k) => (
                         <button
                           key={k}
                           type="button"
@@ -1528,6 +1753,22 @@ function Ledger() {
                 <div className="sm:col-span-2">
                   <Field label={t('finance.txCategory')} hint="از دسته‌های آماده انتخاب کن یا دسته جدید بساز">
                     <CategoryPicker group={groupOfType(type)} value={category} onChange={setCategory} />
+                  </Field>
+                </div>
+                <div className="sm:col-span-2">
+                  <Field label="صندوق / کیف پول" hint="پول از کدام صندوق خارج یا به آن وارد می‌شود">
+                    <select
+                      className="field"
+                      value={fundId ?? ''}
+                      onChange={(e) => setFundId(e.target.value ? Number(e.target.value) : null)}
+                    >
+                      {funds.length === 0 && <option value="">صندوقی تعریف نشده</option>}
+                      {funds.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {fundKindMeta(f.kind).icon} {f.name}
+                        </option>
+                      ))}
+                    </select>
                   </Field>
                 </div>
                 {type === 'invest' ? (
@@ -1577,7 +1818,7 @@ function Ledger() {
 
           <div className="px-4 py-3 border-b border-line flex flex-col sm:flex-row gap-2">
             <div className="flex gap-1.5 flex-wrap">
-              {(['all', 'income', 'expense', 'invest', 'withdraw'] as const).map((f) => (
+              {(['all', 'income', 'expense', 'invest', 'withdraw', 'transfer'] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
@@ -1616,8 +1857,14 @@ function Ledger() {
                       <div key={x.id} className="flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-0 hover:bg-surface-2">
                         <span className="text-[16px]">{meta.icon}</span>
                         <div className="flex-1 min-w-0">
-                          <div className="text-[13px] font-medium truncate">{x.note || x.category}</div>
-                          <div className="text-[11px] text-faint">{x.category} · {meta.label}</div>
+                          <div className="text-[13px] font-medium truncate">
+                            {x.note || (x.type === 'transfer' ? `${fundName(x.fundId)} → ${fundName(x.toFundId)}` : x.category)}
+                          </div>
+                          <div className="text-[11px] text-faint">
+                            {x.type === 'transfer'
+                              ? `انتقال · ${fundName(x.fundId)} → ${fundName(x.toFundId)}`
+                              : `${x.category} · ${meta.label}${x.fundId != null ? ` · ${fundName(x.fundId)}` : ''}`}
+                          </div>
                         </div>
                         <b className="tabular-nums text-[13px]" dir="ltr" style={{ color: meta.color }}>
                           {meta.sign}{groupDigits(x.amount)}
@@ -1764,7 +2011,7 @@ function Ledger() {
               <div className="grid sm:grid-cols-2 gap-3">
                 <Field label={t('projects.entryType')}>
                   <select className="field" value={editType} onChange={(e) => setEditType(e.target.value as TxType)}>
-                    {(Object.keys(TX_META) as TxType[]).map((k) => (
+                    {ADD_TX_TYPES.map((k) => (
                       <option key={k} value={k}>{TX_META[k].icon} {TX_META[k].label}</option>
                     ))}
                   </select>
@@ -1772,6 +2019,21 @@ function Ledger() {
                 <div className="sm:col-span-2">
                   <Field label={t('finance.txCategory')}>
                     <CategoryPicker group={groupOfType(editType)} value={editCategory} onChange={setEditCategory} />
+                  </Field>
+                </div>
+                <div className="sm:col-span-2">
+                  <Field label="صندوق / کیف پول">
+                    <select
+                      className="field"
+                      value={editFundId ?? ''}
+                      onChange={(e) => setEditFundId(e.target.value ? Number(e.target.value) : null)}
+                    >
+                      {funds.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {fundKindMeta(f.kind).icon} {f.name}
+                        </option>
+                      ))}
+                    </select>
                   </Field>
                 </div>
                 <Field label={t('finance.txAmount')}>
@@ -1797,6 +2059,104 @@ function Ledger() {
                 </button>
                 <button type="submit" className="btn btn-primary">
                   ✓ {t('common.save')}
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body,
+        )}
+
+      {/* مودال انتقال بین صندوق‌ها */}
+      {transfer &&
+        createPortal(
+          <div className="fixed inset-0 z-[95] flex items-center justify-center p-4" onClick={() => setTransfer(null)}>
+            <div className="absolute inset-0 bg-black/45" />
+            <form
+              onSubmit={submitTransfer}
+              onClick={(e) => e.stopPropagation()}
+              className="relative card w-full max-w-lg max-h-[88vh] overflow-y-auto p-4 b-pop"
+            >
+              <div className="flex items-center justify-between mb-3">
+                <b className="text-[14.5px]">⇄ {transfer.id ? 'ویرایش انتقال' : 'انتقال بین صندوق‌ها'}</b>
+                <button
+                  type="button"
+                  className="btn btn-ghost !px-2 !py-1 text-[12px]"
+                  onClick={() => setTransfer(null)}
+                  aria-label={t('common.close')}
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="text-[11.5px] text-muted mb-3">
+                انتقال، پول را بین صندوق‌ها جابه‌جا می‌کند و در درآمد، هزینه و سود شمرده نمی‌شود.
+              </p>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <Field label="از صندوق">
+                  <select
+                    className="field"
+                    value={transfer.fromId ?? ''}
+                    onChange={(e) =>
+                      setTransfer({ ...transfer, fromId: e.target.value ? Number(e.target.value) : null })
+                    }
+                  >
+                    <option value="">انتخاب…</option>
+                    {funds.map((f) => (
+                      <option key={f.id} value={f.id}>{fundKindMeta(f.kind).icon} {f.name}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="به صندوق">
+                  <select
+                    className="field"
+                    value={transfer.toId ?? ''}
+                    onChange={(e) =>
+                      setTransfer({ ...transfer, toId: e.target.value ? Number(e.target.value) : null })
+                    }
+                  >
+                    <option value="">انتخاب…</option>
+                    {funds
+                      .filter((f) => f.id !== transfer.fromId)
+                      .map((f) => (
+                        <option key={f.id} value={f.id}>{fundKindMeta(f.kind).icon} {f.name}</option>
+                      ))}
+                  </select>
+                </Field>
+                <Field label="مبلغ">
+                  <NumberInput
+                    value={transfer.amount}
+                    onChange={(n) => setTransfer({ ...transfer, amount: n === 0 ? '' : String(n) })}
+                    placeholder="3000000"
+                    required
+                  />
+                </Field>
+                <Field label={t('finance.txDate')}>
+                  <DatePicker value={transfer.date} onChange={(d) => setTransfer({ ...transfer, date: d })} />
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field label={t('finance.txNote')}>
+                    <TextInput
+                      value={transfer.note}
+                      onChange={(e) => setTransfer({ ...transfer, note: e.target.value })}
+                      placeholder="مثلاً: شارژ تنخواه از بانک"
+                    />
+                  </Field>
+                </div>
+              </div>
+              {transfer.fromId != null && (
+                <div className="text-[11.5px] text-muted mt-2">
+                  ماندهٔ فعلی مبدأ:{' '}
+                  <b className="tabular-nums" dir="ltr">
+                    {groupDigits(fundRows.find((s) => s.id === transfer.fromId)?.balance ?? 0)}
+                  </b>{' '}
+                  تومان
+                </div>
+              )}
+              <div className="flex justify-end gap-2 mt-4">
+                <button type="button" className="btn" onClick={() => setTransfer(null)}>
+                  {t('common.cancel')}
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  ⇄ {t('common.save')}
                 </button>
               </div>
             </form>
